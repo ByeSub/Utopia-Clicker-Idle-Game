@@ -1,0 +1,5 @@
+pygame==2.5.2
+pygame-gui==0.6.9
+mysql-connector-python==8.2.0
+requests==2.31.0
+emoji

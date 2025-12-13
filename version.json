@@ -1,0 +1,9 @@
+{
+    "version": "1.2.0",
+    "release_date": "2025-12-10",
+    "update_url": "http://scarecrow.pics/updates/",
+    "force_update": true,
+    "changelog": [
+        "빌드 업데이트"
+    ]
+}

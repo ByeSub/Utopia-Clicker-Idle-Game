@@ -1,0 +1,45 @@
+# UTF-8
+#
+# 허수아비 온라인 버전 정보
+# 자동 생성: create_version_info.py
+#
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    # 파일 버전 (major.minor.patch.build)
+    filevers=(1, 2, 0, 0),
+    # 제품 버전 (major.minor.patch.build)
+    prodvers=(1, 2, 0, 0),
+    # 마스크 (0x3f = VS_FFI_FILEFLAGSMASK)
+    mask=0x3f,
+    # 플래그 (0x0 = 정식 릴리즈)
+    flags=0x0,
+    # 운영체제 (0x40004 = VOS_NT_WINDOWS32)
+    OS=0x40004,
+    # 파일 타입 (0x1 = VFT_APP)
+    fileType=0x1,
+    # 서브타입 (0x0 = not used for VFT_APP)
+    subtype=0x0,
+    # 날짜 (사용 안 함)
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+      StringTable(
+        u'040904B0',  # 언어 코드: 영어(미국) + 유니코드
+        [
+        StringStruct(u'CompanyName', u'허수아비 게임즈'),
+        StringStruct(u'FileDescription', u'허수아비 온라인 - MMORPG 클리커 게임'),
+        StringStruct(u'FileVersion', u'1.2.0'),
+        StringStruct(u'InternalName', u'허수아비_온라인'),
+        StringStruct(u'LegalCopyright', u'Copyright (C) 2025 허수아비 게임즈. All rights reserved.'),
+        StringStruct(u'OriginalFilename', u'허수아비_온라인.exe'),
+        StringStruct(u'ProductName', u'허수아비 온라인'),
+        StringStruct(u'ProductVersion', u'1.2.0'),
+        StringStruct(u'Comments', u'Released: 2025-12-10')
+        ])
+      ]
+    ),
+    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
+  ]
+)
