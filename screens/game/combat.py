@@ -114,7 +114,7 @@ class CombatSystem:
         
         # 이전 애니메이션 모두 제거하고 새로 생성 (중앙에 1개만)
         g.active_hit_animations = []
-        g.active_hit_animations.append([x, y, 0, 0.0, frames, speed])
+        g.active_hit_animations.append([x, y, 0, 0.0, frames, speed, 'center'])
     
     def create_impact_wave(self, x, y, count=1):
         """
@@ -250,7 +250,7 @@ class CombatSystem:
         """
         notification = None
         
-        # 마녀: 마력 증폭 (치명타 시 다음 공격 20% 증가)
+        # 마녀: 마력 증폭 (치명타 발동시 다음 공격 데미지 20% 증가)
         if character_job == '마녀':
             if is_critical:
                 counter_dict['magic_amplify_buff'] = True
@@ -259,7 +259,7 @@ class CombatSystem:
                 counter_dict['magic_amplify_buff'] = False
                 notification = ("마력 증폭!", (200, 150, 255))
         
-        # 사냥꾼: 야생의 본능 (매 10타마다 2배 데미지)
+        # 사냥꾼: 야생의 본능 (매 10타마다 다음 공격 2배 데미지)
         elif character_job == '사냥꾼':
             counter_dict['wild_instinct_counter'] = counter_dict.get('wild_instinct_counter', 0) + 1
             if counter_dict['wild_instinct_counter'] >= 10:
@@ -270,9 +270,21 @@ class CombatSystem:
         # 암살자: 암습 (5% 확률로 즉사 공격)
         elif character_job == '암살자':
             if random.random() < 0.05:
-                # 허수아비 최대 HP의 10% 데미지
-                # 참고: scarecrow_max_hp는 외부에서 전달받아야 함
+                # 허수아비 최대 HP의 10% 데미지는 외부에서 처리
+                counter_dict['assassin_instant_kill'] = True
                 notification = ("암습!", (150, 0, 150))
+        
+        # 선동가: 대중 선동 (공격시 5% 확률로 데미지 1.5배)
+        elif character_job == '선동가':
+            if random.random() < 0.05:
+                damage = int(damage * 1.5)
+                notification = ("대중 선동!", (255, 200, 100))
+        
+        # 독재자: 철권 통치 (공격시 5% 확률로 데미지 1.5배)
+        elif character_job == '독재자':
+            if random.random() < 0.05:
+                damage = int(damage * 1.5)
+                notification = ("철권 통치!", (200, 50, 50))
         
         return damage, notification
     
@@ -470,10 +482,20 @@ class CombatSystem:
             damage += 10
             g.skill_power_buff_remaining -= 1
         
-        # 암살자 패시브
-        if g.character_job == '암살자' and random.random() < 0.05:
-            damage = int(g.scarecrow_max_hp * 0.1)
+        # 암살자 패시브 (3% 확률로 즉사 공격, 최대 체력의 5%)
+        if g.character_job == '암살자' and random.random() < 0.03:
+            damage = int(g.scarecrow_max_hp * 0.05)
             g.floating_messages.append(("암습!", g.width // 2 - 100, 220, 1.5, (150, 0, 150)))
+        
+        # 선동가 패시브 (공격시 5% 확률로 데미지 1.5배)
+        if g.character_job == '선동가' and random.random() < 0.05:
+            damage = int(damage * 1.5)
+            g.floating_messages.append(("대중 선동!", g.width // 2 - 100, 220, 1.5, (255, 200, 100)))
+        
+        # 독재자 패시브 (공격시 5% 확률로 데미지 1.5배)
+        if g.character_job == '독재자' and random.random() < 0.05:
+            damage = int(damage * 1.5)
+            g.floating_messages.append(("철권 통치!", g.width // 2 - 100, 220, 1.5, (200, 50, 50)))
         
         # 치명타 계산
         critical_chance = sum(item.get('critical', 0) for item in g.equipped_items.values())
@@ -508,11 +530,14 @@ class CombatSystem:
                 damage = max(1, damage - g.special_value)
             elif g.special_ability == 'reflect':
                 reflect_damage = int(damage * g.special_value / 100)
+                # 저항 능력치로 반사 데미지 감소
+                reflect_damage = int(reflect_damage * (1 - g.total_resistance / 100))
                 g.player_hp = max(0, g.player_hp - reflect_damage)
                 g.update_top_info()
         
-        # 방어력 및 속성 배율 적용
-        damage = max(1, damage - g.scarecrow_defense)
+        # 방어력 및 속성 배율 적용 (불굴 능력치로 방어력 관통)
+        effective_defense = g.scarecrow_defense * (1 - g.total_penetration / 100)
+        damage = max(1, damage - effective_defense)
         element_multiplier = g.calculate_element_damage_multiplier()
         damage = int(damage * element_multiplier)
         
@@ -534,7 +559,9 @@ class CombatSystem:
         g.damage_texts.append([damage, damage_x, damage_y, 60, is_critical])
         
         # 타격음
-        if g.hit_sound and g.sfx_enabled:
+        if g.hit_sound and getattr(g, 'attack_sfx_enabled', True):
+            volume = getattr(g, 'attack_sfx_volume', 0.6)
+            g.hit_sound.set_volume(volume)
             g.hit_sound.play()
         
         # 생명 흡수
@@ -597,10 +624,12 @@ class CombatSystem:
         
         if len(g.mercenary_hit_frames) > 0:
             g.active_hit_animations = []
-            g.active_hit_animations.append([hit_x, hit_y, 0, 0.0, g.mercenary_hit_frames, g.mercenary_hit_speed])
+            g.active_hit_animations.append([hit_x, hit_y, 0, 0.0, g.mercenary_hit_frames, g.mercenary_hit_speed, 'center'])
         
         # 사운드
-        if hasattr(g, 'mercenary_hit_sound') and g.mercenary_hit_sound:
+        if hasattr(g, 'mercenary_hit_sound') and g.mercenary_hit_sound and getattr(g, 'mercenary_sfx_enabled', True):
+            volume = getattr(g, 'mercenary_sfx_volume', 0.6)
+            g.mercenary_hit_sound.set_volume(volume)
             g.mercenary_hit_sound.play()
     
     @staticmethod

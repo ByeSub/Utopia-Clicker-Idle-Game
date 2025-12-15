@@ -38,17 +38,21 @@ class StatsCalculator:
         total_greed = sum(float(item.get('greed', 0)) for item in g.equipped_items.values())
         total_penetration = sum(float(item.get('penetration', 0)) for item in g.equipped_items.values())
         
-        # 정복자 포인트 추가 (1포인트당 10씩)
+        # 정복자 포인트 추가
+        # 근력/도벽/경험: 1포인트당 10씩
         total_strength += g.conqueror_strength * 10
         total_thievery += g.conqueror_thievery * 10
         total_experience += g.conqueror_experience * 10
-        total_regeneration += g.conqueror_regeneration * 10
-        # 행운/신용/치명/인색/불굴: 1포인트당 1%씩 증가
+        # 재생: 1포인트당 66.1씩
+        total_regeneration += g.conqueror_regeneration * 66.1
+        # 행운/신용/치명/인색/불굴/저항: 1포인트당 1%씩 증가
         total_luck += g.conqueror_luck
         total_credit += g.conqueror_credit
         total_critical += g.conqueror_critical
         total_greed += g.conqueror_greed
         total_penetration += g.conqueror_penetration
+        # 저항은 0.5%씩 증가
+        total_resistance = g.conqueror_resistance * 0.5
         
         # 칭호 효과 추가
         if g.active_title:
@@ -118,6 +122,7 @@ class StatsCalculator:
         g.critical = skill_stats['critical']
         g.greed = skill_stats['greed']
         g.penetration = skill_stats['penetration']
+        g.resistance = total_resistance  # 저항 능력치
         
         # 공격력 계산
         g.player_attack = int(base_attack + g.strength)

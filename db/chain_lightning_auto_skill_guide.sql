@@ -1,0 +1,19 @@
+-- 연쇄 번개 스킬 자동 발동 설명
+-- 
+-- 1. 스킬이 player_owned_skills에 등록되어야 함
+-- 2. 스킬이 player_skills 테이블에 장착되어야 함 (slot_index 0-7)
+-- 3. trigger_type이 'manual'인 액티브 스킬이 자동으로 쿨타임마다 발동됨
+-- 
+-- 연쇄 번개 스킬 데이터 확인:
+-- - effect_value의 count: 공격 횟수
+-- - level_scaling의 damage_multiply: 각 타격마다 데미지 증가 비율
+-- 
+-- 예시: 플레이어에게 연쇄 번개 스킬 지급 (user_id = 1)
+-- INSERT INTO player_owned_skills (user_id, skill_id, level, created_at)
+-- VALUES (1, 'chain_lightning', 1, NOW())
+-- ON DUPLICATE KEY UPDATE level = level;
+-- 
+-- 예시: 연쇄 번개 스킬을 슬롯 0에 장착
+-- INSERT INTO player_skills (user_id, skill_id, slot_index, created_at)
+-- VALUES (1, 'chain_lightning', 0, NOW())
+-- ON DUPLICATE KEY UPDATE slot_index = 0;

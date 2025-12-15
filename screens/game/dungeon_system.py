@@ -102,29 +102,48 @@ class DungeonSystem:
         g.floating_messages.append(('던전에서 퇴장했습니다', g.width // 2 - 100, 300, 2.0, (100, 200, 255)))
     
     def spawn_dungeon_monster(self):
-        """던전 몬스터 소환"""
+        """던전 몬스터 소환 - MonsterData 사용"""
         g = self.game
         
         if g.current_dungeon not in self.dungeon_data:
             return
         
-        data = self.dungeon_data[g.current_dungeon]
-        selected_monster = random.choice(data['monsters'])
+        # MonsterData에서 던전 몬스터 가져오기
+        monster_data = g.monster_data.get_dungeon_monster(g.dungeon_monster_level + 1)
         
-        g.dungeon_monster_name = selected_monster['name']
-        g.dungeon_monster_special = selected_monster.get('special', None)
-        g.dungeon_monster_level += 1
-        g.dungeon_monster_max_hp = data['hp_base'] + (g.dungeon_monster_level - 1) * data['hp_increment']
-        g.dungeon_monster_hp = g.dungeon_monster_max_hp
-        
-        # 몬스터 이미지 로드 (280x280으로 크게)
-        try:
-            monster_img = pygame.image.load(get_resource_path(f'images/monster/{data["folder"]}/{selected_monster["image"]}')).convert_alpha()
-            g.dungeon_monster_image = pygame.transform.scale(monster_img, (280, 280))
-            print(f"✅ 던전 몬스터 이미지 로드 성공: {g.dungeon_monster_name} (특성: {g.dungeon_monster_special})")
-        except Exception as e:
-            print(f"⚠️ 던전 몬스터 이미지 로드 실패: {e}")
-            g.dungeon_monster_image = None
+        if monster_data:
+            g.dungeon_monster_name = monster_data.get('name', '알 수 없는 몬스터')
+            g.dungeon_monster_special = monster_data.get('special_ability')
+            g.dungeon_monster_level += 1
+            g.dungeon_monster_max_hp = monster_data.get('max_hp', 100000)
+            g.dungeon_monster_hp = g.dungeon_monster_max_hp
+            
+            # 몬스터 이미지 로드 (280x280으로 크게)
+            image_path = monster_data.get('image_path', 'images/monster_slime.png')
+            try:
+                monster_img = pygame.image.load(get_resource_path(image_path)).convert_alpha()
+                g.dungeon_monster_image = pygame.transform.scale(monster_img, (280, 280))
+                print(f"✅ 던전 몬스터 이미지 로드 성공: {g.dungeon_monster_name} (특성: {g.dungeon_monster_special})")
+            except Exception as e:
+                print(f"⚠️ 던전 몬스터 이미지 로드 실패: {image_path}, {e}")
+                g.dungeon_monster_image = None
+        else:
+            # 폴백: 기존 방식
+            data = self.dungeon_data[g.current_dungeon]
+            selected_monster = random.choice(data['monsters'])
+            
+            g.dungeon_monster_name = selected_monster['name']
+            g.dungeon_monster_special = selected_monster.get('special', None)
+            g.dungeon_monster_level += 1
+            g.dungeon_monster_max_hp = data['hp_base'] + (g.dungeon_monster_level - 1) * data['hp_increment']
+            g.dungeon_monster_hp = g.dungeon_monster_max_hp
+            
+            try:
+                monster_img = pygame.image.load(get_resource_path(f'images/monster/{data["folder"]}/{selected_monster["image"]}')).convert_alpha()
+                g.dungeon_monster_image = pygame.transform.scale(monster_img, (280, 280))
+            except Exception as e:
+                print(f"⚠️ 던전 몬스터 이미지 로드 실패: {e}")
+                g.dungeon_monster_image = None
     
     def attack_dungeon_monster(self):
         """던전 몬스터 공격"""

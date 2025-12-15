@@ -22,6 +22,7 @@ if sys.platform == 'win32':
         pass
 from config.settings import GameSettings
 from core.game_data import initialize_game_data, get_game_data
+from core.monster_data import MonsterData
 
 # Phase 2-3 리팩토링
 from screens.game.ui import UIRenderer
@@ -43,31 +44,101 @@ from screens.game.mercenary_system import MercenarySystem
 from systems.effect_manager import EffectManager
 from screens.game.title_system import TitleSystem
 from screens.game.alignment_system import AlignmentSystem
+from screens.game.enchantment import EnchantmentSystem
 from systems.chat import ChatSystem
 
 class GameScreen:
-    def __init__(self, width, height, user, db):
+    def __init__(self, width, height, user, db, character=None):
         self.width = width
         self.height = height
         self.user = user
         self.db = db
+        self.character = character  # 선택된 캐릭터 정보
+        
+        # 중요 속성 미리 초기화 (예외 발생 시에도 접근 가능하도록)
+        self.manager = None
+        self.last_force_logout_check = time.time()
+        self.force_logout_check_interval = 5.0
+        self.potion_button_pressed = None
+        self.potion_button_hold_time = 0
+        self.potion_purchase_interval = 0.1
+        self.enhancement_in_progress = False
+        self.enhancement_start_time = 0
+        self.enhancement_sound = None
+        self.passive_animation_angle = 0
+        self.click_scale = 1.0
+        self.click_rotation = 0
+        self.screen_shake_intensity = 0
+        self.active_hit_animations = []
+        self.critical_effects = []
+        self.is_dead = False
+        self.death_flash_timer = 0
+        self.floating_messages = []
+        self.max_floating_messages = 30
+        self.notifications = []
+        self.auto_click_blocked = False
+        self.block_start_time = 0
+        self.block_duration = 0
+        self.warning_count = 0
+        self.suspicious_clicks = 0
+        self.click_timestamps = []
+        self.last_update_check_time = time.time()
+        self.update_check_interval = 600
+        
+        # 스킬 애니메이션 시스템 초기화
+        self.skill_animations = []
+        self.projectiles = []
+        self.damage_texts = []
         
         # 게임 데이터 로드 초기화
-        self.game_data = initialize_game_data(db)
+        try:
+            self.game_data = initialize_game_data(db)
+            self.monster_data = MonsterData(db)
+        except Exception as e:
+            print(f"게임 데이터 초기화 오류: {e}")
+            import traceback
+            traceback.print_exc()
+            raise
         
-        # 설정값 초기화 (이전에는 DB에서 로드)
-        self.bgm_enabled = self.game_data.get_setting('bgm_enabled', True)
-        self.sfx_enabled = self.game_data.get_setting('sfx_enabled', True)
-        self.bgm_volume = self.game_data.get_setting('bgm_volume', 0.3)
-        self.sfx_volume = self.game_data.get_setting('sfx_volume', 0.5)
-        self.effect_quality = self.game_data.get_setting('effect_quality', 2)
-        self.screen_brightness = self.game_data.get_setting('screen_brightness', 1.0)
-        self.show_notifications = self.game_data.get_setting('show_notifications', True)
-        self.show_damage_numbers = self.game_data.get_setting('show_damage_numbers', True)
-        self.fps_limit = self.game_data.get_setting('fps_limit', 120)  # FPS 제한 설정
-        self.auto_save_interval = self.game_data.get_setting('auto_save_interval', 10)
-        self.potion_auto_use_threshold = self.game_data.get_setting('potion_auto_use_threshold', 0.3)  # 자동 사용 임계값 (30%)
-        pygame.mixer.music.set_volume(self.bgm_volume)
+        # 설정값 초기화 - DB에서 로드 시도
+        temp_stats = None
+        if self.character:
+            temp_stats = self.db.get_player_stats_by_character(self.character['id'])
+        else:
+            temp_stats = self.db.get_player_stats(self.user['id'])
+        
+        # 오디오 설정
+        if temp_stats:
+            self.bgm_enabled = temp_stats.get('bgm_enabled') if temp_stats.get('bgm_enabled') is not None else True
+            self.sfx_enabled = temp_stats.get('sfx_enabled') if temp_stats.get('sfx_enabled') is not None else True
+            self.bgm_volume = float(temp_stats.get('bgm_volume') or 0.3)
+            self.sfx_volume = float(temp_stats.get('sfx_volume') or 0.5)
+            self.graphics_quality = temp_stats.get('graphics_quality') or 2
+            self.fps_limit = temp_stats.get('frame_rate') or 60
+            self.show_notifications = temp_stats.get('notifications_enabled') if temp_stats.get('notifications_enabled') is not None else True
+            self.show_damage_numbers = temp_stats.get('show_damage_text') if temp_stats.get('show_damage_text') is not None else True
+        else:
+            self.bgm_enabled = True
+            self.sfx_enabled = True
+            self.bgm_volume = 0.3
+            self.sfx_volume = 0.5
+            self.graphics_quality = 2
+            self.fps_limit = 60
+            self.show_notifications = True
+            self.show_damage_numbers = True
+        
+        # 기타 설정 (기본값)
+        self.effect_quality = 2
+        self.screen_brightness = 1.0
+        self.auto_save_interval = 10
+        self.potion_auto_use_threshold = 0.3
+        
+        # 배경음 볼륨 적용
+        if self.bgm_enabled:
+            pygame.mixer.music.set_volume(self.bgm_volume)
+        else:
+            pygame.mixer.music.set_volume(0)
+        
         self.music_playlist = []  # 음악 재생 목록
         self.current_music_index = 0  # 현재 재생 중인 곡 인덱스
         self.load_background_music()
@@ -79,10 +150,13 @@ class GameScreen:
         self.box_open_count = 0
         self.next_box_price = self.game_data.get_setting('initial_box_price', 1)
         self.current_box_price = 0  # 유물 상태
+        self.box_level = 1  # 골드 상자 레벨 (초기값 1)
+        self.box_total_spent = 0  # 골드 상자에 사용한 총 골드
         
         # 유물 상태
         self.artifact_box_open_count = 0
         self.next_artifact_box_price = self.game_data.get_setting('initial_artifact_box_price', 100)
+        self.artifact_box_sale_disabled = True  # 유물상자 판매 중단 플래그
         
         # 유물 인벤토리
         self.artifact_inventory = []  # [{'id': str, 'name': str, 'duration': int, 'effect': dict}, ...]
@@ -114,43 +188,61 @@ class GameScreen:
             self.lucky_guy_image = pygame.image.load(get_resource_path('images/luckyguy.png'))
             self.lucky_guy_image = pygame.transform.scale(self.lucky_guy_image, (80, 80))
         except:
-            print("럭키가이 이미지를 로드하지 못했습니다.")
+            pass
         
         # 암상인 이미지
         self.black_merchant_image = None
         try:
             self.black_merchant_image = pygame.image.load(get_resource_path('images/black_market.png'))
             self.black_merchant_image = pygame.transform.scale(self.black_merchant_image, (80, 80))
-            print("암상인 이미지를 로드했습니다.")
         except:
-            print("암상인 이미지를 로드하지 못했습니다.")
+            pass
         
         # 상자 이미지
         self.box_image = None
         try:
             self.box_image = pygame.image.load(get_resource_path('images/box.png')).convert_alpha()
             self.box_image = pygame.transform.scale(self.box_image, (120, 120))
-            print("상자 이미지를 로드했습니다.")
         except:
-            print("상자 이미지를 로드하지 못했습니다.")
+            pass
         
         # 유물 상태 이미지
         self.artifact_box_image = None
         try:
             self.artifact_box_image = pygame.image.load(get_resource_path('images/box2.png')).convert_alpha()
             self.artifact_box_image = pygame.transform.scale(self.artifact_box_image, (120, 120))
-            print("유물 상태 이미지를 로드했습니다.")
         except:
-            print("유물 상태 이미지를 로드하지 못했습니다.")
+            pass
+        
+        # 우편 아이콘 이미지
+        self.mail_gold_icon = None
+        self.mail_diamond_icon = None
+        self.mail_item_icon = None
+        try:
+            self.mail_gold_icon = pygame.image.load(get_resource_path('images/icon/INV_Misc_Coin_01.PNG')).convert_alpha()
+            self.mail_gold_icon = pygame.transform.scale(self.mail_gold_icon, (20, 20))
+        except:
+            pass
+        
+        try:
+            self.mail_diamond_icon = pygame.image.load(get_resource_path('images/icon/INV_Misc_Gem_Diamond_01.PNG')).convert_alpha()
+            self.mail_diamond_icon = pygame.transform.scale(self.mail_diamond_icon, (20, 20))
+        except:
+            pass
+        
+        try:
+            self.mail_item_icon = pygame.image.load(get_resource_path('images/icon/Item_Shop_GiftBox01.PNG')).convert_alpha()
+            self.mail_item_icon = pygame.transform.scale(self.mail_item_icon, (20, 20))
+        except:
+            pass
         
         # 스킬 슬롯 이미지
         self.background_image = None
         try:
             self.background_image = pygame.image.load(get_resource_path('images/game_background.png')).convert()
             self.background_image = pygame.transform.scale(self.background_image, (self.width, self.height))
-            print("게임 배경 이미지를 로드했습니다.")
         except:
-            print("게임 배경 이미지를 로드하지 못했습니다.")
+            pass
         
         # 허수아비 이미지
         self.scarecrow_image = None
@@ -158,16 +250,14 @@ class GameScreen:
         try:
             self.scarecrow_image = pygame.image.load(get_resource_path('images/scarecrow.png')).convert_alpha()
             self.scarecrow_image = pygame.transform.scale(self.scarecrow_image, (280, 280))
-            print("? ����ƺ� �̹��� �ε� ����")
         except:
-            print("?? ����ƺ� �̹����� ã�� �� �����ϴ�. �⺻ �׷����� ����մϴ�.")
+            pass
         
         try:
             self.scarecrow_special_image = pygame.image.load(get_resource_path('images/scarecrow_special.png')).convert_alpha()
             self.scarecrow_special_image = pygame.transform.scale(self.scarecrow_special_image, (280, 280))
-            print("특수 허수아비 이미지를 로드했습니다.")
         except:
-            print("특수 허수아비 이미지를 로드하지 못했습니다.")
+            pass
         
         # 특수 허수아비 버프받은 이미지
         self.special_scarecrow_images = {}
@@ -201,14 +291,24 @@ class GameScreen:
         # 충격파 애니메이션 최적화 (UI에서 N프레임마다 업데이트)
         self.frame_counter = 0
         self.ui_update_interval = self.game_data.get_setting('ui_update_interval', 2)
+        self.max_floating_messages = 30  # floating_messages 최대 개수 (성능 최적화)
         
-        # 스프라이트 최적화 모드
-        self.enable_particles = self.game_data.get_setting('enable_particles', False)
-        self.enable_screen_shake = self.game_data.get_setting('enable_screen_shake', False)
-        self.enable_impact_waves = self.game_data.get_setting('enable_impact_waves', False)
+        # 스프라이트 최적화 모드 (DB에서 로드)
+        if temp_stats:
+            self.enable_particles = temp_stats.get('enable_particles', True)
+            self.enable_screen_shake = temp_stats.get('enable_screen_shake', True)
+            self.enable_impact_waves = temp_stats.get('enable_impact_waves', True)
+            self.show_floating_messages = temp_stats.get('show_floating_messages', True)
+            self.ui_update_interval = temp_stats.get('ui_update_interval', 2)
+        else:
+            self.enable_particles = True
+            self.enable_screen_shake = True
+            self.enable_impact_waves = True
+            self.show_floating_messages = True
+            self.ui_update_interval = 2
         
-        # 자동사냥 시스템
-        self.auto_hunt_enabled = self.game_data.get_setting('auto_hunt_enabled', True)
+        # 자동사냥 시스템 (초기값, 나중에 레벨 로드 후 업데이트)
+        self.auto_hunt_enabled = True  # 기본값 True, 레벨 로드 후 조정
         self.auto_hunt_timer = 0
         self.auto_hunt_count = 0  # 자동사냥 횟수 (10회까지 가능)
         
@@ -224,6 +324,11 @@ class GameScreen:
         self.job_combinations = self.game_data.get_job_combinations()
         self.build_selection = [None, None]  # 충격파의 2개 선택
         self.build_reset_count = 0  # 초기화 횟수
+        
+        # 직업별 숙련도 시스템
+        self.job_proficiency = {}  # {job_id: {'exp': int, 'level': int, 'total_exp': int}}
+        self.proficiency_per_kill = 10  # 허수아비 처치당 기본 숙련도 경험치
+        self.max_proficiency_level = 50  # 최대 숙련도 레벨
         
         # 유물 상태 이미지
         self.auto_hunt_button_clicks = 0  # 자동사냥 버튼 클릭 횟수
@@ -273,17 +378,32 @@ class GameScreen:
         # 스킬 아이콘 캐시 (성능 향상)
         self.skill_icons = {}
         
-        # 상자 이미지 캐시
+        # 포션 이미지 캐시
         self.hp_potion_img_cached = None
         self.mp_potion_img_cached = None
+        
+        # load_potion_icon을 사용하여 포션 아이콘 로드
+        hp_potion_icon = self.load_potion_icon('hp_potion_01')
+        if hp_potion_icon:
+            self.hp_potion_img_cached = pygame.transform.scale(hp_potion_icon, (46, 46))
+        
+        mp_potion_icon = self.load_potion_icon('mp_potion_01')
+        if mp_potion_icon:
+            self.mp_potion_img_cached = pygame.transform.scale(mp_potion_icon, (46, 46))
+        
+        # 다이아몬드 아이콘 이미지 캐시
+        self.diamond_icon_img = None
         try:
-            hp_img = pygame.image.load(get_resource_path('images/items/hp_potion_01.jpg'))
-            self.hp_potion_img_cached = pygame.transform.scale(hp_img, (46, 46))  # slot_size - 8
+            diamond_img = pygame.image.load(get_resource_path('images/icon/INV_Misc_Gem_Diamond_01.PNG'))
+            self.diamond_icon_img = pygame.transform.scale(diamond_img, (20, 20))
         except:
             pass
+        
+        # 골드 아이콘 이미지 캐시
+        self.gold_icon_img = None
         try:
-            mp_img = pygame.image.load(get_resource_path('images/items/mp_potion_01.jpg'))
-            self.mp_potion_img_cached = pygame.transform.scale(mp_img, (46, 46))
+            gold_img = pygame.image.load(get_resource_path('images/icon/INV_Misc_Coin_01.PNG'))
+            self.gold_icon_img = pygame.transform.scale(gold_img, (20, 20))
         except:
             pass
         
@@ -291,7 +411,7 @@ class GameScreen:
         self.enhancement_target = None  # 강화할 장비 슬롯
         self.enhancement_in_progress = False  # 강화 진행 중 여부
         self.enhancement_sound = None  # 강화 사운드
-        self.enhancement_start_time = 0  # 강화 사운드 �ð�
+        self.enhancement_start_time = 0  # 강화 사운드
         
         # 퀘스트 시스템
         self.show_quest_window = False
@@ -302,13 +422,12 @@ class GameScreen:
         self.quest_hover_index = -1
         self.last_quest_reset_check = 0  # 유물 상태에서 퀘스트 초기화 확인 타이머
         
-        # 강화 사운드 �ε�
+        # 강화 사운드
         try:
             self.enhancement_sound = pygame.mixer.Sound('sounds/enhancement.mp3')
             self.enhancement_sound.set_volume(0.5)
         except:
             self.enhancement_sound = None
-            print("강화 사운드를 로드하지 못했습니다. sounds/enhancement.mp3 파일을 추가해주세요.")
         
         # 상단 메뉴바
         self.menu_bar_rects = {}  # 메뉴바 버튼 영역
@@ -327,6 +446,10 @@ class GameScreen:
         self.block_start_time = 0  # 유물 상태 시작 시간
         self.block_duration = self.game_data.get_setting('auto_click_block_duration', 60)
         self.warning_count = 0  # 경고 횟수
+        
+        # 강제 로그아웃 체크
+        self.last_force_logout_check = time.time()
+        self.force_logout_check_interval = 5.0  # 5초마다 체크
         
         # 업적 UI 인터페이스 상태
         self.achievement_category = 'all'  # 'all', 'completed', 'incomplete'
@@ -359,6 +482,8 @@ class GameScreen:
         self.conqueror_action = 0  # 행동력 (스킬 사용 횟수 제한)
         self.conqueror_penetration = 0  # 관통력 (방어력 무시)
         self.conqueror_resistance = 0  # 저항력 (상태이상/디버프 저항 확률)
+        self.conqueror_defense = 0  # 방어도 (레벨 1000+, 1포인트당 10 방어)
+        self.conqueror_evasion = 0  # 회피 (레벨 1500+, 1포인트당 0.5% 회피)
         self.available_conqueror_points = 0  # 남은 가용한 포인트
         self.total_conqueror_points_earned = 0  # 총 획득한 포인트
         
@@ -368,9 +493,16 @@ class GameScreen:
         
         # 허수아비 상태
         self.scarecrow_level = 1
+        self.player_level = 1  # player_level은 scarecrow_level의 별칭
         self.scarecrow_hp = 10
         self.scarecrow_max_hp = 10
+        self.scarecrow_sp = 0  # SP (스킬 포인트/스탠스 포인트)
+        self.scarecrow_max_sp = 10  # 최대 SP
         self.scarecrow_defense = 0  # 방어력
+        self.scarecrow_attack = 0  # 공격력
+        self.scarecrow_critical = 0  # 치명타 확률 (%)
+        self.scarecrow_evasion = 0  # 회피 확률 (%)
+        self.scarecrow_hit_counter = 0  # 타격 카운터 (10번 당하면 1번 공격)
         self.scarecrows_defeated = 0
         self.is_special_scarecrow = False
         self.special_ability = None  # 'evasion', 'escape', 'reflect'
@@ -421,6 +553,8 @@ class GameScreen:
         self.inventory = {}  # {item_id: {'name': str, 'count': int, 'auto_use': bool, 'threshold': float}}
         self.hovered_inventory_slot = None
         self.inventory_slot_rects = []  # 클릭 영역들 (item_id, rect) 리스트
+        self.dragging_item = None  # 드래그 중인 아이템 ID
+        self.dragging_item_index = None  # 드래그 시작 인덱스
         
         # 장비 슬롯 (DB에서 로드)
         self.equipment_slots = self._load_equipment_slots()
@@ -429,6 +563,7 @@ class GameScreen:
         self.pending_equipment = None  # 획득한 장비 임시 저장
         self.pending_artifact = None  # 획득한 유물 임시 저장
         self.selected_equipment = None  # 클릭한 장비 장비 슬롯 (옵션 창용)
+        self.pending_inventory_item = None  # 클릭한 인벤토리 아이템 (사용/폐기 선택용)
         
         # 아코디언 접기 상태
         self.equipment_accordion_open = True  # 착용 장비 펼침/접힘
@@ -485,23 +620,37 @@ class GameScreen:
         
         # UI 시스템
         import os
-        font_path = os.path.join(os.path.dirname(__file__), 'fonts', 'NanumGothic.ttf')
-        self.manager = pygame_gui.UIManager((width, height), 'theme.json')
-        # UIManager에 폰트 추가
-        self.manager.add_font_paths('NanumGothic', font_path)
-        self.manager.preload_fonts([{'name': 'NanumGothic', 'point_size': 14, 'style': 'regular'}])
+        try:
+            font_path = os.path.join(os.path.dirname(__file__), 'fonts', 'NanumGothic.ttf')
+            self.manager = pygame_gui.UIManager((width, height), 'theme.json')
+            # UIManager에 폰트 추가
+            self.manager.add_font_paths('NanumGothic', font_path)
+            self.manager.preload_fonts([{'name': 'NanumGothic', 'point_size': 14, 'style': 'regular'}])
+        except Exception as e:
+            print(f"pygame_gui UIManager 초기화 실패: {e}")
+            # theme.json 없이 다시 시도
+            try:
+                self.manager = pygame_gui.UIManager((width, height))
+            except:
+                # 최후의 수단: 더미 매니저
+                self.manager = None
         
         # 자동저장 타이머 (1초 = 60프레임)
         self.auto_save_timer = 60.0
         self.last_save_message_timer = 0
         
-        # 한글 폰트 로드 (Nanum Gothic 폰트 로드)
+        # 한글 폰트 로드 (Nanum Gothic 폰트 로드) - 성능 최적화: 필요한 모든 크기 미리 로드
         font_path = get_resource_path('fonts/NanumGothic.ttf')
+        self.korean_font_micro = pygame.font.Font(font_path, 9)  # 9px 추가
+        self.korean_font_mini = pygame.font.Font(font_path, 10)  # 10px 추가
         self.korean_font_tiny = pygame.font.Font(font_path, 12)
         self.korean_font_small = pygame.font.Font(font_path, 14)
         self.korean_font = pygame.font.Font(font_path, 16)
-        self.korean_font_medium = pygame.font.Font(font_path, 16)
+        self.korean_font_medium = pygame.font.Font(font_path, 18)  # 18px 추가
+        self.korean_font_medium_20 = pygame.font.Font(font_path, 20)  # 20px 추가
         self.korean_font_large = pygame.font.Font(font_path, 24)
+        self.korean_font_xl = pygame.font.Font(font_path, 28)  # 28px 추가
+        self.korean_font_xxl = pygame.font.Font(font_path, 48)  # 48px 추가 (카운트다운용)
         
         # 이모지 폰트 로드
         emoji_font_path = get_resource_path('fonts/NotoColorEmoji-Regular.ttf')
@@ -540,6 +689,12 @@ class GameScreen:
         self.mercenary_system = MercenarySystem(self)
         self.title_system = TitleSystem(self)
         self.alignment_system = AlignmentSystem(self)
+        self.enchantment_system = EnchantmentSystem(self)
+        
+        # 스킬 엔진 초기화 (데이터 기반 스킬 시스템)
+        from systems.skill_engine import SkillEngine
+        self.skill_engine = SkillEngine(self)
+        
         self.add_system_log("Phase 2-3 시스템 초기화 완료")
         
         # UI 생성
@@ -558,9 +713,6 @@ class GameScreen:
         self.scarecrow_rect = pygame.Rect(scarecrow_x, scarecrow_y, 250, 350)
         self.scarecrow_clicked = False
         self.click_animation_timer = 0
-        
-        # 충격파 데미지 텍스트
-        self.damage_texts = []  # [(damage, x, y, timer), ...]
         
         # 히트 사운드 (플레이어 공격 효과음)
         try:
@@ -586,6 +738,15 @@ class GameScreen:
         player_nickname = self.user.get('nickname', self.user.get('username', '플레이어'))
         self.add_chat_message('시스템', f'{player_nickname} 님이 접속하셨습니다.', (150, 255, 150))
     
+    def add_floating_message(self, text, x, y, duration, color):
+        """플로팅 메시지 추가 (설정에 따라 표시 여부 결정)"""
+        if self.show_floating_messages:
+            self.floating_messages.append((text, x, y, duration, color))
+            
+            # 최대 개수 제한
+            if len(self.floating_messages) > self.max_floating_messages:
+                self.floating_messages.pop(0)
+    
     def load_special_scarecrow_images(self):
         """특수 디버프 상태 허수아비 이미지 로드"""
         debuff_types = [
@@ -600,7 +761,7 @@ class GameScreen:
                 image = pygame.image.load(image_path).convert_alpha()
                 image = pygame.transform.scale(image, (280, 280))
                 self.special_scarecrow_images[debuff] = image
-                print(f"? {debuff} 특수 디버프 이미지 로드 완료")
+                print(f"{debuff} 특수 디버프 이미지 로드 완료")
             except:
                 # 이미지 로드 실패 시 None으로 설정 (기본 이미지 사용)
                 self.special_scarecrow_images[debuff] = None
@@ -612,25 +773,25 @@ class GameScreen:
         if hit_effect:
             self.hit_sprite_frames = hit_effect['frames']
             self.hit_frame_speed = hit_effect['speed']
-            print(f"? DB에서 히트 효과 로드 완료")
+            print(f"DB에서 히트 효과 로드 완료")
         else:
-            print(f"?? DB에서 히트 효과 로드 실패")
+            print(f"DB에서 히트 효과 로드 실패")
         
         # 크리티컬 효과 로드
         critical_effect = self.effect_manager.load_effect('critical')
         if critical_effect:
             self.critical_sprite_frames = critical_effect['frames']
             self.critical_frame_speed = critical_effect['speed']
-            print(f"? DB에서 크리티컬 효과 로드 완료")
+            print(f"DB에서 크리티컬 효과 로드 완료")
         else:
-            print(f"?? DB에서 크리티컬 효과 로드 실패")
+            print(f"DB에서 크리티컬 효과 로드 실패")
         
         # 용병 히트 효과 로드
         mercenary_hit_effect = self.effect_manager.load_effect('mercenary_hit')
         if mercenary_hit_effect:
             self.mercenary_hit_frames = mercenary_hit_effect['frames']
             self.mercenary_hit_speed = mercenary_hit_effect['speed']
-            print(f"? DB에서 용병 히트 효과 로드 완료")
+            print(f"DB에서 용병 히트 효과 로드 완료")
         else:
             self.mercenary_hit_frames = []
             self.mercenary_hit_speed = 0.05
@@ -639,7 +800,7 @@ class GameScreen:
         """효과 이펙트 (DB에서 다시 로드)"""
         self.effect_manager.reload_all()
         self.load_effects()
-        print("? 효과 이펙트 다시 로드 완료")
+        print("효과 이펙트 다시 로드 완료")
     
     
     def load_skill_icon(self, skill_id, icon_filename=None):
@@ -669,18 +830,49 @@ class GameScreen:
                     self.skill_icons[skill_id] = pygame.transform.scale(icon_image, (36, 36))
                     print(f"스킬 아이콘 로드 완료: {skill_id} ({matching_files[0]})")
                     return self.skill_icons[skill_id]
-                else:
-                    print(f"스킬 아이콘 파일 없음: {icon_filename}")
-                    self.skill_icons[skill_id] = None
-                    return None
-            else:
-                print(f"아이콘 이미지 폴더 없음: {icon_dir}")
-                self.skill_icons[skill_id] = None
-                return None
         except Exception as e:
             print(f"스킬 아이콘 로드 실패: {skill_id} - {e}")
-            self.skill_icons[skill_id] = None
-            return None
+        
+        return None
+    
+    def load_potion_icon(self, potion_id):
+        """포션 아이콘 이미지 로드"""
+        if not hasattr(self, 'potion_icons'):
+            self.potion_icons = {}
+        
+        if potion_id in self.potion_icons:
+            return self.potion_icons[potion_id]
+        
+        try:
+            # 포션 ID에 따른 아이콘 파일명 매핑
+            icon_mapping = {
+                'hp_potion': 'INV_Alchemy_80_Potion01Red.PNG',
+                'hp_potion_01': 'INV_Alchemy_80_Potion01Red.PNG',
+                'mp_potion': 'INV_Alchemy_80_Potion01Blue.PNG',
+                'mp_potion_01': 'INV_Alchemy_80_Potion01Blue.PNG'
+            }
+            
+            # HP/MP 포션 자동 감지
+            if 'hp' in potion_id.lower():
+                icon_filename = 'INV_Alchemy_80_Potion01Red.PNG'
+            elif 'mp' in potion_id.lower():
+                icon_filename = 'INV_Alchemy_80_Potion01Blue.PNG'
+            else:
+                icon_filename = icon_mapping.get(potion_id, 'INV_Alchemy_80_Potion01Red.PNG')
+            icon_dir = get_resource_path('images/icon')
+            icon_path = os.path.join(icon_dir, icon_filename)
+            
+            if os.path.exists(icon_path):
+                icon_image = pygame.image.load(icon_path)
+                self.potion_icons[potion_id] = icon_image
+                print(f"포션 아이콘 로드 완료: {potion_id} ({icon_filename})")
+                return self.potion_icons[potion_id]
+            else:
+                print(f"포션 아이콘 파일을 찾을 수 없음: {icon_path}")
+        except Exception as e:
+            print(f"포션 아이콘 로드 실패: {e}")
+        
+        return None
     
     def get_achievements_list(self):
         """업적 목록 (DB에서 로드)"""
@@ -866,14 +1058,14 @@ class GameScreen:
         # DB에서 기술 데이터를 불러오기
         skills_data = self.db.get_all_skills()
         
-        # 유물 상태를 변환 (DB의 형식에 맞게)
+        # 상태를 변환 (DB의 형식에 맞게)
         skills = []
         for skill in skills_data:
             # is_shop_item이 0이거나 가격이 0 이하인 경우 제외
             if not skill.get('is_shop_item', 0) or skill['price'] <= 0:
                 continue
                 
-            # 충격파 설명에 줄바꿈 문자 적용
+            # 설명에 줄바꿈 문자 적용
             description = skill['description']
             
             skills.append({
@@ -881,8 +1073,11 @@ class GameScreen:
                 'name': skill['name'],
                 'description': description,
                 'price': skill['price'],
-                'icon': skill.get('icon', '?'),
-                'type': skill.get('skill_type', 'passive')
+                'icon': skill.get('icon', 'O'),
+                'type': skill.get('skill_type', 'passive'),
+                'shop_price_type': skill.get('shop_price_type', 'diamond'),
+                'shop_gold_price': skill.get('shop_gold_price', 0),
+                'shop_diamond_price': skill.get('shop_diamond_price', skill['price'])
             })
         
         # DB에서 기술 데이터를 불러오지 못한 경우 기본 기술 목록 반환
@@ -893,7 +1088,7 @@ class GameScreen:
                 'name': '일타 강사',
                 'description': '100번 적 처치\n콤보 10회 달성\n공격력 +10',
                 'price': 5500,  # 가격
-                'icon': '??',
+                'icon': 'one_hit_teacher',
                 'type': 'passive'
             },
             {
@@ -901,7 +1096,7 @@ class GameScreen:
                 'name': '골드 러시',
                 'description': '골드 획득량 증가\n5% 확률로\n골드 2배 획득',
                 'price': 5500,
-                'icon': '??',
+                'icon': 'gold_rush.png',
                 'type': 'passive'
             },
             {
@@ -909,7 +1104,7 @@ class GameScreen:
                 'name': '생명 흡수',
                 'description': '공격 시\n5% 확률로\nHP 회복',
                 'price': 5500,
-                'icon': '??',
+                'icon': 'life_drain.png',
                 'type': 'passive'
             },
             {
@@ -917,7 +1112,7 @@ class GameScreen:
                 'name': '콤보 마스터',
                 'description': '콤보 횟수 증가\n5회 달성\n콤보 공격력 +50%',
                 'price': 5500,
-                'icon': '?',
+                'icon': 'combo_master.png',
                 'type': 'passive'
             },
             {
@@ -925,7 +1120,7 @@ class GameScreen:
                 'name': '치명타 강화',
                 'description': '치명타 확률 증가\n+10%\n치명타 피해량 3배',
                 'price': 5500,
-                'icon': '??',
+                'icon': 'Ability_CriticalStrike.PNG',
                 'type': 'passive'
             }
         ]
@@ -984,11 +1179,11 @@ class GameScreen:
         
         info = f"플레이어: {display_name} - ({self.character_job}){active_title_name} / "
         info += f"허수아비 Lv: {self.scarecrow_level} / "
-        info += f"골드: {int(self.gold)} / 다이아몬드: {self.diamond}"
+        info += f"골드: {self.format_number(self.gold)} / 다이아몬드: {self.diamond} / 상자레벨: Lv.{self.box_level}"
         
-        # 충격파 상태 표시
+        # 능력치 요약
         if self.debuff_timer > 0:
-            info += f" | ?? 충격파 {int(self.debuff_timer)}초"
+            info += f" 남은 디버프 {int(self.debuff_timer)}초"
         
         return info
     
@@ -1038,191 +1233,119 @@ class GameScreen:
     # draw_menu_bar를 UIRenderer로 이동
     
     def check_legitimate_click(self):
-        """자동 클릭 여부 확인 (일반 클릭만 허용)"""
+        """자동 클릭 여부 확인 (최적화 및 개선된 매크로 감지)"""
         current_time = time.time()
         
         # 자동 클릭 차단 확인
         if self.auto_click_blocked:
             elapsed = current_time - self.block_start_time
             if elapsed >= self.block_duration:
-                # 차단 해제
-                # update 메서드에서 코드를 실행해야 함
+                # update 메서드에서 해제 처리
                 pass
             else:
-                # 현재 차단 상태 메시지
-                remaining = int(self.block_duration - elapsed)
-                self.floating_messages.append((
-                    f'⚠️ 클릭이 차단된 상태 ({remaining}초 남음)',
-                    self.width // 2 - 140, 300, 1.0, (255, 50, 50)
-                ))
+                # 메시지 표시 빈도 감소 (5초마다)
+                if not hasattr(self, '_last_block_msg') or current_time - self._last_block_msg > 5:
+                    remaining = int(self.block_duration - elapsed)
+                    self.floating_messages.append((
+                        f'⚠️ 클릭 차단 ({remaining}초)',
+                        self.width // 2 - 100, 300, 1.0, (255, 50, 50)
+                    ))
+                    self._last_block_msg = current_time
                 return False
         
-        # 클릭 타임스탬프 기록 (최근 50개 유지)
+        # 클릭 타임스탬프 기록 (최근 30개로 감소하여 메모리 최적화)
         self.click_timestamps.append(current_time)
-        if len(self.click_timestamps) > 50:
+        if len(self.click_timestamps) > 30:
             self.click_timestamps.pop(0)
         
-        # 최근 클릭 분석
-        if len(self.click_timestamps) >= 10:
-            recent_clicks = self.click_timestamps[-10:]
+        # 최근 15개 클릭 분석 (분석 빈도 감소)
+        if len(self.click_timestamps) >= 15 and self.total_clicks % 5 == 0:
+            recent_clicks = self.click_timestamps[-15:]
             
-            # 1. 최근 클릭 간격 계산
+            # 1. 클릭 간격 계산 (벡터화 최적화)
             intervals = [recent_clicks[i] - recent_clicks[i-1] for i in range(1, len(recent_clicks))]
             avg_interval = sum(intervals) / len(intervals)
             
-            # 2. 클릭 간격 표준편차 계산 (변화도 감지)
+            # 2. 표준편차 계산 (변동성 측정)
             variance = sum((x - avg_interval) ** 2 for x in intervals) / len(intervals)
             std_dev = variance ** 0.5
             
-            # 3. 1초 이내 클릭 횟수 체크
-            clicks_in_1sec = len([t for t in self.click_timestamps if current_time - t <= 1.0])
+            # 3. 1초당 클릭 횟수
+            clicks_in_1sec = sum(1 for t in self.click_timestamps if current_time - t <= 1.0)
             
-            # 4. 의심스러운 클릭 탐지
+            # 4. 매크로 패턴 감지 (개선된 알고리즘)
             suspicious = False
             reason = ''
+            penalty = 0
             
-            # 1초에 20회 이상 클릭 (불가능한 수준)
-            if clicks_in_1sec >= 20:
+            # 초당 30회 이상 (물리적으로 불가능)
+            if clicks_in_1sec >= 30:
                 suspicious = True
-                reason = f'초당 {clicks_in_1sec}회 클릭 (매크로)'
-                self.suspicious_clicks += 3  # 높은 의심도 추가
+                reason = f'초당 {clicks_in_1sec}회 (매크로)'
+                penalty = 5  # 즉시 차단급
             
-            # 최근 클릭 간격 0.03초 미만 (불가능한 수준)
-            elif avg_interval < 0.03:
+            # 초당 20회 이상 (매우 의심)
+            elif clicks_in_1sec >= 20:
                 suspicious = True
-                reason = f'클릭 간격 {avg_interval:.3f}초 (로봇)'
-                self.suspicious_clicks += 2
+                reason = f'초당 {clicks_in_1sec}회 (고속)'
+                penalty = 3
             
-            # 표준편차 0.008 미만 + 평균 0.15초 미만 (패턴 의심)
-            elif std_dev < 0.008 and avg_interval < 0.15:
+            # 평균 간격 0.025초 미만 (40 CPS 이상)
+            elif avg_interval < 0.025:
                 suspicious = True
-                reason = f'일정한 간격 (패턴 {std_dev:.4f})'
-                self.suspicious_clicks += 2
+                reason = f'간격 {int(1/avg_interval)}CPS'
+                penalty = 3
             
-            # 1초에 50회 이상 클릭 (매크로 의심)
-            elif clicks_in_1sec >= 50:
+            # 표준편차 0.005 미만 + 평균 0.1초 미만 (로봇 패턴)
+            elif std_dev < 0.005 and avg_interval < 0.1:
                 suspicious = True
-                reason = f'초당 {clicks_in_1sec}회 클릭 (의심)'
-                self.suspicious_clicks += 1
+                reason = f'패턴 일정 (σ={std_dev:.4f})'
+                penalty = 2
+            
+            # 표준편차 0.01 미만 + 평균 0.08초 미만 (의심)
+            elif std_dev < 0.01 and avg_interval < 0.08:
+                suspicious = True
+                reason = f'패턴 유사 (σ={std_dev:.3f})'
+                penalty = 1
+            
             
             if suspicious:
-                # 경고 단계 (의심도 5회)
-                if self.suspicious_clicks >= 5 and self.warning_count < 3:
+                self.suspicious_clicks += penalty
+                
+                # 즉시 차단 (penalty 5 이상)
+                if penalty >= 5:
+                    self.auto_click_blocked = True
+                    self.block_start_time = current_time
+                    self.block_duration = 300  # 5분 차단
+                    self.warning_count = 3
+                    self.add_notification(
+                        f'❌ 매크로 감지! {self.block_duration}초 차단',
+                        5.0, (255, 0, 0)
+                    )
+                    print(f'[차단] 매크로 감지: {self.user["username"]} - {reason}')
+                    return False
+                
+                # 경고 단계 (누적 6회마다)
+                if self.suspicious_clicks >= 6 and self.warning_count < 3:
                     self.warning_count += 1
+                    self.suspicious_clicks = 0
                     self.add_notification(
                         f'⚠️ 클릭 패턴 경고 {self.warning_count}/3: {reason}',
                         3.0, (255, 150, 0)
                     )
-                    self.suspicious_clicks = 0
                 
-                # 차단 단계 (경고 3회 이상)
-                if self.warning_count >= 3:
+                # 3회 경고 후 차단
+                elif self.warning_count >= 3:
                     self.auto_click_blocked = True
                     self.block_start_time = current_time
-                    self.block_duration = 120  # 2분 차단
+                    self.block_duration = 180  # 3분 차단
                     self.add_notification(
-                        f'❌ 클릭이 차단됨! {self.block_duration}초 동안 대기',
+                        f'❌ 클릭 차단! {self.block_duration}초 대기',
                         5.0, (255, 0, 0)
                     )
                     self.floating_messages.append((
-                        '자동화 프로그램 사용 감지',
-                        self.width // 2 - 120, 280, 4.0, (255, 50, 50)
-                    ))
-                    # 로그 기록
-                    print(f'[경고] 자동 클릭 차단: 사용자 {self.user["username"]} - {reason}')
-                    return False
-        
-        return True
-    def check_legitimate_click(self):
-        """자동 클릭 여부 확인 (일반 클릭만 허용)"""
-        current_time = time.time()
-        
-        # 유물 상태 자동 클릭 차단 확인
-        if self.auto_click_blocked:
-            elapsed = current_time - self.block_start_time
-            if elapsed >= self.block_duration:
-                # 유물 상태
-                # update 메서드에서 코드를 실행해야 함
-                pass
-            else:
-                # 차단 중 메시지 표시
-                remaining = int(self.block_duration - elapsed)
-                self.floating_messages.append((
-                    f'클릭이 차단됨! ({remaining}초 남음)',
-                    self.width // 2 - 140, 300, 1.0, (255, 50, 50)
-                ))
-                return False
-        
-        # 클릭 타임스탬프 기록 (최대 50개 유지)
-        self.click_timestamps.append(current_time)
-        if len(self.click_timestamps) > 50:
-            self.click_timestamps.pop(0)
-        
-        # 최근 클릭 분석
-        if len(self.click_timestamps) >= 10:
-            recent_clicks = self.click_timestamps[-10:]
-            
-            # 1. 최근 클릭 간격 계산
-            intervals = [recent_clicks[i] - recent_clicks[i-1] for i in range(1, len(recent_clicks))]
-            avg_interval = sum(intervals) / len(intervals)
-            
-            # 2. 클릭 간격 표준편차 계산 (변동성 측정)
-            variance = sum((x - avg_interval) ** 2 for x in intervals) / len(intervals)
-            std_dev = variance ** 0.5
-            
-            # 3. 1초에 몇 회 클릭 확인
-            clicks_in_1sec = len([t for t in self.click_timestamps if current_time - t <= 1.0])
-            
-            # 4. 의심스러운 클릭 패턴 감지
-            suspicious = False
-            reason = ''
-            
-            # 1초에 20회 이상 클릭 (의심)
-            if clicks_in_1sec >= 20:
-                suspicious = True
-                reason = f'초당 {clicks_in_1sec}회 클릭 (의심)'
-                self.suspicious_clicks += 3  # 매우 의심스러운 패턴
-            
-            # 평균 클릭 간격 0.03초 미만 (의심)
-            elif avg_interval < 0.03:
-                suspicious = True
-                reason = f'평균 클릭 간격 {avg_interval:.3f}초 (의심)'
-                self.suspicious_clicks += 2
-            
-            # 표준편차 0.008 미만 + 평균 0.15초 미만 (의심)
-            elif std_dev < 0.008 and avg_interval < 0.15:
-                suspicious = True
-                reason = f'클릭 간격 변동성 낮음 (표준편차 {std_dev:.4f})'
-                self.suspicious_clicks += 2
-            
-            # 1초에 50회 이상 클릭 (의심)
-            elif clicks_in_1sec >= 50:
-                suspicious = True
-                reason = f'초당 {clicks_in_1sec}회 클릭 (의심)'
-                self.suspicious_clicks += 1
-            
-            if suspicious:
-                # 경고 횟수 (최대 5회)
-                if self.suspicious_clicks >= 5 and self.warning_count < 3:
-                    self.warning_count += 1
-                    self.add_notification(
-                        f'자동 클릭 경고 {self.warning_count}/3: {reason}',
-                        3.0, (255, 150, 0)
-                    )
-                    self.suspicious_clicks = 0
-                
-                # 경고 횟수 (최대 3회)
-                if self.warning_count >= 3:
-                    self.auto_click_blocked = True
-                    self.block_start_time = current_time
-                    self.block_duration = 120  # 2분 차단
-                    self.add_notification(
-                        f'자동 클릭 차단! {self.block_duration}초 동안 차단됩니다.',
-                        5.0, (255, 0, 0)
-                    )
-                    self.floating_messages.append((
-                        '자동 클릭 차단됨',
-                        self.width // 2 - 120, 280, 4.0, (255, 50, 50)
+                        '자동 클릭 감지',
+                        self.width // 2 - 80, 280, 4.0, (255, 50, 50)
                     ))
                     # 로그 출력
                     print(f'[경고] 자동 클릭 차단: 사용자 {self.user["username"]} - {reason}')
@@ -1261,13 +1384,16 @@ class GameScreen:
             print("배경음악 파일을 찾을 수 없습니다. music/ 폴더에 음악 파일을 추가해주세요.")
     
     def play_next_music(self):
-        """다음 곡 재생 (재생 목록이 2곡 이상일 때)"""
+        """다음 곡 재생 (랜덤)"""
         if len(self.music_playlist) > 1:
-            self.current_music_index = (self.current_music_index + 1) % len(self.music_playlist)
+            import random
+            # 현재 곡과 다른 곡을 랜덤으로 선택
+            available_indices = [i for i in range(len(self.music_playlist)) if i != self.current_music_index]
+            self.current_music_index = random.choice(available_indices)
             try:
                 pygame.mixer.music.load(self.music_playlist[self.current_music_index])
                 pygame.mixer.music.play(0)
-                print(f"다음 곡 재생: {self.music_playlist[self.current_music_index]}")
+                print(f"랜덤 곡 재생: {self.music_playlist[self.current_music_index]}")
             except Exception as e:
                 print(f"다음 곡 로드 오류: {e}")
     
@@ -1320,11 +1446,11 @@ class GameScreen:
                         # 강제 업데이트 필요
                         self.force_update_required = True
                         self.new_update_detected = True
-                        print(f"?? 강제 업데이트 필요: {local_version} -> {server_version}")
+                        print(f"강제 업데이트 필요: {local_version} -> {server_version}")
                     else:
                         # 선택적 업데이트
                         self.new_update_detected = True
-                        print(f"? 선택적 업데이트 필요: {local_version} -> {server_version}")
+                        print(f"선택적 업데이트 필요: {local_version} -> {server_version}")
         except Exception as e:
             print(f"버전 확인 오류: {e}")
         
@@ -1361,11 +1487,11 @@ class GameScreen:
                         self.force_update_required = True
                         self.new_update_detected = True
                         self.update_countdown = 30.0
-                        self.notifications.append((f"?? 강제 업데이트 {server_version} 필요! 30초 내에 업데이트 해주세요.", 30.0, (255, 100, 100)))
-                        print(f"?? 강제 업데이트 필요: {self.current_version} -> {server_version}")
+                        self.notifications.append((f"강제 업데이트 {server_version} 필요! 30초 내에 업데이트 해주세요.", 30.0, (255, 100, 100)))
+                        print(f"강제 업데이트 필요: {self.current_version} -> {server_version}")
                     else:
                         # 선택적 업데이트
-                        self.notifications.append((f"?? 선택적 업데이트 {server_version} 필요! 게임을 종료 후 업데이트하세요.", 10.0, (100, 255, 100)))
+                        self.notifications.append((f"선택적 업데이트 {server_version} 필요! 게임을 종료 후 업데이트하세요.", 10.0, (100, 255, 100)))
                         print(f"선택적 업데이트 필요: {self.current_version} -> {server_version}")
                     self.update_notified = True
                 elif server_ver <= current_ver:
@@ -1578,13 +1704,39 @@ class GameScreen:
         
         # DB에 저장
         self.db.save_attendance(self.user['id'], today_str)
-        self.db.update_gold(self.user['id'], self.gold, self.diamond)
+        self.update_gold_db()
         
         # 알림 표시
         self.add_notification(reward_msg, 3.0, reward_color)
         self.floating_messages.append((f"다이아+{reward_diamond}", self.width // 2 - 50, 300, 2.0, reward_color))
         
         print(f"출석 체크 완료: {today_str} (다이아 +{reward_diamond})")
+    
+    def use_skill_by_slot(self, slot_index):
+        """슬롯 번호로 스킬 사용 (F1~F8)"""
+        if slot_index < 0 or slot_index >= len(self.equipped_skills):
+            return
+        
+        skill_data = self.equipped_skills[slot_index]
+        if skill_data is None:
+            self.add_notification(f"F{slot_index + 1}: 스킬이 장착되지 않음", 1.5, (255, 100, 100))
+            return
+        
+        # F1 슬롯 여부 전달 (선지자/심판관 패시브 적용)
+        is_f1 = (slot_index == 0)
+        
+        # 스킬 엔진으로 스킬 사용
+        result = self.skill_engine.use_skill_manual(skill_data['id'], is_f1_skill=is_f1)
+        
+        if result['success']:
+            # 성공 메시지
+            bonus_msg = ""
+            if is_f1 and self.character_job in ['선지자', '심판관']:
+                bonus_msg = " (효과 2배!)"
+            self.add_notification(f"⚡ {skill_data['name']}{bonus_msg}", 1.5, (100, 255, 100))
+        else:
+            # 실패 메시지 (쿨타임, 마나 부족 등)
+            self.add_notification(result['message'], 1.5, (255, 100, 100))
     
     def send_chat_message(self):
         """채팅 메시지 전송"""
@@ -1629,9 +1781,121 @@ class GameScreen:
             # 초기화 안 됐을 때 임시로 출력
             print(message)
     
+    def load_job_proficiency(self):
+        """직업별 숙련도 불러오기"""
+        try:
+            cursor = self.db.connection.cursor(dictionary=True)
+            cursor.execute("""
+                SELECT job_id, exp, level, total_exp 
+                FROM job_proficiency 
+                WHERE user_id = %s
+            """, (self.user['id'],))
+            
+            rows = cursor.fetchall()
+            for row in rows:
+                job_id_str = str(row['job_id'])  # 문자열로 변환
+                self.job_proficiency[job_id_str] = {
+                    'exp': row['exp'],
+                    'level': row['level'],
+                    'total_exp': row['total_exp']
+                }
+            cursor.close()
+            self.add_system_log(f"직업 숙련도 로드 완료: {len(self.job_proficiency)}개 직업")
+        except Exception as e:
+            self.add_system_log(f"직업 숙련도 로드 실패: {e}")
+    
+    def save_job_proficiency(self):
+        """직업별 숙련도 저장"""
+        try:
+            cursor = self.db.connection.cursor()
+            for job_id, data in self.job_proficiency.items():
+                cursor.execute("""
+                    INSERT INTO job_proficiency (user_id, job_id, exp, level, total_exp)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        exp = VALUES(exp),
+                        level = VALUES(level),
+                        total_exp = VALUES(total_exp)
+                """, (self.user['id'], job_id, data['exp'], data['level'], data['total_exp']))
+            self.db.connection.commit()
+            cursor.close()
+        except Exception as e:
+            self.add_system_log(f"직업 숙련도 저장 실패: {e}")
+    
+    def gain_job_proficiency(self):
+        """직업 숙련도 경험치 획득 (빌드로 선택한 직업들에게만)"""
+        # 빌드 선택된 직업들에게 경험치 지급
+        for job_id in self.build_selection:
+            if job_id is not None:
+                # 해당 직업의 숙련도가 없으면 초기화
+                if job_id not in self.job_proficiency:
+                    self.job_proficiency[job_id] = {
+                        'exp': 0,
+                        'level': 1,
+                        'total_exp': 0
+                    }
+                
+                prof = self.job_proficiency[job_id]
+                
+                # 경험치 획득량 계산 (기본 10)
+                exp_gain = self.proficiency_per_kill
+                
+                # 경험치 보너스 (정복자 경험치 능력치)
+                exp_bonus = 1 + (self.conqueror_experience * 0.01)  # 1당 1% 증가
+                exp_gain = int(exp_gain * exp_bonus)
+                
+                prof['exp'] += exp_gain
+                prof['total_exp'] += exp_gain
+                
+                # 레벨업 체크
+                required_exp = self.calculate_proficiency_exp_required(prof['level'])
+                while prof['exp'] >= required_exp and prof['level'] < self.max_proficiency_level:
+                    prof['exp'] -= required_exp
+                    prof['level'] += 1
+                    
+                    # 레벨업 알림
+                    job_name = self.available_jobs.get(job_id, f'직업 {job_id}')
+                    self.add_notification(f"{job_name} 숙련도 Lv.{prof['level']} 달성!", 3.0, (100, 255, 100))
+                    self.floating_messages.append((
+                        f"{job_name} 숙련도 레벨업!",
+                        self.width // 2 - 150, 250, 2.5, (100, 255, 200)
+                    ))
+                    
+                    required_exp = self.calculate_proficiency_exp_required(prof['level'])
+    
+    def calculate_proficiency_exp_required(self, level):
+        """숙련도 레벨업에 필요한 경험치 계산"""
+        # 레벨당 100 경험치씩 증가 (1레벨: 100, 2레벨: 200, 3레벨: 300...)
+        return level * 100
+    
+    def get_job_proficiency_bonus(self, job_id):
+        """특정 직업의 숙련도 보너스 계산"""
+        if job_id not in self.job_proficiency:
+            return {}
+        
+        prof_level = self.job_proficiency[job_id]['level']
+        
+        # 레벨당 보너스 (레벨당 1%씩 증가)
+        bonus_percent = prof_level * 1  # 레벨당 1%
+        
+        # 직업별 보너스 효과 (해당 직업 특화 능력치 강화)
+        bonuses = {
+            'damage': bonus_percent,       # 공격력 증가
+            'critical': bonus_percent * 0.5,  # 치명타 확률 증가
+            'defense': bonus_percent * 0.5,   # 방어력 증가
+            'exp': bonus_percent * 0.5,       # 경험치 획득량 증가
+            'gold': bonus_percent * 0.5       # 골드 획득량 증가
+        }
+        
+        return bonuses
+    
     def load_player_data(self):
         """플레이어 데이터 로드"""
-        stats = self.db.get_player_stats(self.user['id'])
+        # 캐릭터 정보가 있으면 캐릭터 ID로 로드, 없으면 user_id로 로드 (기존 호환성)
+        if self.character:
+            stats = self.db.get_player_stats_by_character(self.character['id'])
+        else:
+            stats = self.db.get_player_stats(self.user['id'])
         if stats:
             self.gold = stats['gold']
             self.diamond = stats.get('diamond', 0)
@@ -1639,6 +1903,10 @@ class GameScreen:
             self.box_open_count = stats['box_open_count']
             # 골드 상자 다음 가격
             self.next_box_price = self.calculate_box_price(self.box_open_count)
+            
+            # 골드 상자 레벨 관련 데이터 로드 (DB에 없으면 계산)
+            self.box_total_spent = stats.get('box_total_spent', 0)
+            self.box_level = self.calculate_box_level()
             
             # 유물 상자 개수 및 가격 로드
             self.artifact_box_open_count = stats.get('artifact_box_open_count', 0)
@@ -1692,12 +1960,29 @@ class GameScreen:
             
             # 허수아비 상태
             self.scarecrow_level = stats['scarecrow_level']
+            self.player_level = self.scarecrow_level  # player_level은 scarecrow_level의 별칭
             self.scarecrow_hp = stats['scarecrow_hp']
             self.scarecrow_max_hp = stats['scarecrow_max_hp']
+            self.scarecrow_sp = stats.get('scarecrow_sp', 0)
+            self.scarecrow_max_sp = stats.get('scarecrow_max_sp', 10)
+            
+            # 자동사냥 설정 (레벨 1000 이하는 강제 ON)
+            if self.player_level < 1000:
+                self.auto_hunt_enabled = True
+            else:
+                self.auto_hunt_enabled = self.game_data.get_setting('auto_hunt_enabled', True)
+            self.scarecrow_attack = stats.get('scarecrow_attack', 0)
+            self.scarecrow_critical = stats.get('scarecrow_critical', 0)
+            self.scarecrow_evasion = stats.get('scarecrow_evasion', 0)
+            self.scarecrow_hit_counter = stats.get('scarecrow_hit_counter', 0)
             self.scarecrows_defeated = stats['scarecrows_defeated']
             
             # 허수아비 방어력 계산 (CombatSystem 사용)
             self.scarecrow_defense = self.combat_system.calculate_scarecrow_defense(self.scarecrow_level)
+            
+            # 레벨 300 이상일 때 허수아비 능력치 계산
+            if self.scarecrow_level >= 300:
+                self.calculate_scarecrow_stats()
             
             # 특수 허수아비 상태 설정
             self.is_special_scarecrow = stats.get('is_special_scarecrow', False)
@@ -1722,6 +2007,8 @@ class GameScreen:
             self.conqueror_greed = stats.get('conqueror_greed', 0)
             self.conqueror_penetration = float(stats.get('conqueror_penetration', 0))
             self.conqueror_resistance = stats.get('conqueror_resistance', 0)
+            self.conqueror_defense = stats.get('conqueror_defense', 0)
+            self.conqueror_evasion = stats.get('conqueror_evasion', 0)
             self.available_conqueror_points = stats.get('available_conqueror_points', 0)
             self.total_conqueror_points_earned = stats.get('total_conqueror_points_earned', 0)
             
@@ -1731,12 +2018,20 @@ class GameScreen:
             # 설정 값 (불러온 설정 값이 없으면 기본값 사용)
             if 'bgm_enabled' in stats and stats['bgm_enabled'] is not None:
                 self.bgm_enabled = bool(stats['bgm_enabled'])
+            else:
+                self.bgm_enabled = True
             if 'sfx_enabled' in stats and stats['sfx_enabled'] is not None:
                 self.sfx_enabled = bool(stats['sfx_enabled'])
+            else:
+                self.sfx_enabled = True
             if 'bgm_volume' in stats and stats['bgm_volume'] is not None:
                 self.bgm_volume = float(stats['bgm_volume'])
+            else:
+                self.bgm_volume = 0.30
             if 'sfx_volume' in stats and stats['sfx_volume'] is not None:
                 self.sfx_volume = float(stats['sfx_volume'])
+            else:
+                self.sfx_volume = 0.50
             if 'effect_quality' in stats and stats['effect_quality'] is not None:
                 self.effect_quality = int(stats['effect_quality'])
             else:
@@ -1767,6 +2062,37 @@ class GameScreen:
                 self.potion_auto_use_threshold = float(stats['potion_auto_use_threshold'])
             else:
                 self.potion_auto_use_threshold = 0.3
+            
+            # 새로운 오디오 설정 (player_stats 테이블)
+            if 'attack_sfx_volume' in stats and stats['attack_sfx_volume'] is not None:
+                self.attack_sfx_volume = float(stats['attack_sfx_volume'])
+            else:
+                self.attack_sfx_volume = 0.6
+            
+            if 'attack_sfx_enabled' in stats and stats['attack_sfx_enabled'] is not None:
+                self.attack_sfx_enabled = bool(stats['attack_sfx_enabled'])
+            else:
+                self.attack_sfx_enabled = True
+            
+            if 'mercenary_sfx_volume' in stats and stats['mercenary_sfx_volume'] is not None:
+                self.mercenary_sfx_volume = float(stats['mercenary_sfx_volume'])
+            else:
+                self.mercenary_sfx_volume = 0.6
+            
+            if 'mercenary_sfx_enabled' in stats and stats['mercenary_sfx_enabled'] is not None:
+                self.mercenary_sfx_enabled = bool(stats['mercenary_sfx_enabled'])
+            else:
+                self.mercenary_sfx_enabled = True
+            
+            if 'skill_sfx_volume' in stats and stats['skill_sfx_volume'] is not None:
+                self.skill_sfx_volume = float(stats['skill_sfx_volume'])
+            else:
+                self.skill_sfx_volume = 0.6
+            
+            if 'skill_sfx_enabled' in stats and stats['skill_sfx_enabled'] is not None:
+                self.skill_sfx_enabled = bool(stats['skill_sfx_enabled'])
+            else:
+                self.skill_sfx_enabled = True
             
             # 효과 품질 설정
             effect_quality = getattr(self, 'effect_quality', 2)
@@ -1812,8 +2138,10 @@ class GameScreen:
             self.player_hp = max(1, min(self.player_hp, self.player_max_hp))
             self.player_mp = max(0, min(self.player_mp, self.player_max_mp))
         
-        # 장착 아이템 불러오기
-        equipped = self.db.get_equipped_items(self.user['id'])
+        # 장착 아이템 불러오기 (캐릭터별)
+        load_id = self.character['id'] if self.character else self.user['id']
+        use_character_id = self.character is not None
+        equipped = self.db.get_equipped_items(load_id, use_character_id=use_character_id)
         for item in equipped:
             # 장착 아이템에 기본 희귀도 설정 (희귀도 정보가 없으면)
             if 'rarity_name' not in item or item['rarity_name'] is None:
@@ -1836,6 +2164,9 @@ class GameScreen:
         # 업적/칭호 불러오기
         self.load_achievements_data()
         self.load_titles_data()
+        
+        # 직업별 숙련도 불러오기
+        self.load_job_proficiency()
     
     def load_buffs(self):
         """버프 상태 불러오기"""
@@ -1850,8 +2181,10 @@ class GameScreen:
         self.add_system_log(f"{len(self.buff_slots)}개의 버프를 불러왔습니다.")
     
     def load_achievements_data(self):
-        """업적 데이터 불러오기"""
-        achievements = self.db.load_achievements(self.user['id'])
+        """업적 데이터 불러오기 (캐릭터별)"""
+        load_id = self.character['id'] if self.character else self.user['id']
+        use_character_id = self.character is not None
+        achievements = self.db.load_achievements(load_id, use_character_id=use_character_id)
         self.completed_achievements = []
         self.achievement_progress = {}
         
@@ -1895,12 +2228,12 @@ class GameScreen:
         stat_name_kr = stat_korean.get(effect['stat'], effect['stat'])
         buff_id = f"artifact_{stat_name_kr}"  # 유물 버프 ID 생성
         buff_name = f"{stat_name_kr} +{effect['percent']}%"
-        icon = '?'
+        icon = 'O'
         
         # 유물 상태 데이터 생성 (형식: stat:percent 문자열)
         buff_data = f"{stat_name_kr}:{effect['percent']}"
         self.add_buff(buff_id, buff_name, icon, duration_seconds, buff_data)
-        print(f"? {artifact['name']} 사용! {buff_name} ({duration_minutes}분)")
+        print(f"{artifact['name']} 사용! {buff_name} ({duration_minutes}분)")
     
     def add_buff(self, buff_id, buff_name, icon, duration_seconds, buff_data=''):
         """버프 추가 (시간제한)"""
@@ -2009,14 +2342,18 @@ class GameScreen:
             if event.ui_element == self.box_button:
                 self.open_box()
             elif event.ui_element == self.artifact_box_button:
-                self.open_artifact_box()
+                if self.artifact_box_sale_disabled:
+                    self.add_notification("유물상자는 현재 판매 중단되었습니다.", 3.0, (255, 100, 100))
+                else:
+                    self.open_artifact_box()
             elif event.ui_element == self.revive_button:
                 self.revive_player()
             elif hasattr(self, 'popup_close_button') and event.ui_element == self.popup_close_button:
                 self.close_popup()
             return
         
-        self.manager.process_events(event)
+        if self.manager:
+            self.manager.process_events(event)
         
         # 키보드 입력 이벤트 처리
         if event.type == pygame.KEYDOWN:
@@ -2047,6 +2384,9 @@ class GameScreen:
                 # 유물 보류 상태 취소
                 elif self.pending_artifact:
                     self.pending_artifact = None
+                # 인벤토리 아이템 선택 취소
+                elif self.pending_inventory_item:
+                    self.pending_inventory_item = None
                 # 스킬 구매 보류 상태 취소
                 elif self.pending_skill:
                     self.cancel_skill_purchase()
@@ -2068,7 +2408,24 @@ class GameScreen:
             
             # 팝업이 활성화 상태가 아니고 채팅 입력 중이 아닐 때만 키보드 입력 활성화
             elif not self.active_popup and not self.pending_skill and not self.pending_equipment and not self.chat_system.chat_input_active:
-                if event.key == pygame.K_c:
+                # F1~F8 스킬 단축키
+                if event.key == pygame.K_F1:
+                    self.use_skill_by_slot(0)
+                elif event.key == pygame.K_F2:
+                    self.use_skill_by_slot(1)
+                elif event.key == pygame.K_F3:
+                    self.use_skill_by_slot(2)
+                elif event.key == pygame.K_F4:
+                    self.use_skill_by_slot(3)
+                elif event.key == pygame.K_F5:
+                    self.use_skill_by_slot(4)
+                elif event.key == pygame.K_F6:
+                    self.use_skill_by_slot(5)
+                elif event.key == pygame.K_F7:
+                    self.use_skill_by_slot(6)
+                elif event.key == pygame.K_F8:
+                    self.use_skill_by_slot(7)
+                elif event.key == pygame.K_c:
                     self.active_popup = 'mercenary'
                 elif event.key == pygame.K_i:
                     self.open_inventory_popup()
@@ -2088,9 +2445,9 @@ class GameScreen:
                         self.open_lore_popup()  # 로어 팝업 열기
                 elif event.key == pygame.K_d:
                     # 디버그 메시지 출력
-                    self.add_notification("?? 디버그 메시지 출력되었습니다", 2.0, (255, 200, 100))
+                    self.add_notification("던전이 준비중입니다.", 2.0, (255, 200, 100))
                 elif event.key == pygame.K_r:
-                    self.floating_messages.append(('레벨업 (테스트)', self.width // 2 - 70, 300, 2.0, (255, 200, 100)))
+                    self.floating_messages.append(('레이드가 준비중입니다.', self.width // 2 - 70, 300, 2.0, (255, 200, 100)))
                 elif event.key == pygame.K_m:
                     self.open_conqueror_popup()
                 elif event.key == pygame.K_u:
@@ -2098,11 +2455,17 @@ class GameScreen:
                 elif event.key == pygame.K_t:
                     self.open_title_popup()
                 elif event.key == pygame.K_g:
-                    self.floating_messages.append(('골드 (테스트)', self.width // 2 - 60, 300, 2.0, (255, 200, 100)))
+                    self.floating_messages.append(('길드 시스템이 준비중입니다.', self.width // 2 - 60, 300, 2.0, (255, 200, 100)))
                 elif event.key == pygame.K_p:
-                    self.floating_messages.append(('은화 (테스트)', self.width // 2 - 60, 300, 2.0, (255, 200, 100)))
+                    self.floating_messages.append(('파티 시스템이 준비중입니다.', self.width // 2 - 60, 300, 2.0, (255, 200, 100)))
                 elif event.key == pygame.K_s:
                     self.open_shop_popup()
+                elif event.key == pygame.K_o:
+                    # 우편함 단축키
+                    if self.active_popup == 'mail':
+                        self.active_popup = None
+                    else:
+                        self.active_popup = 'mail'
                 elif event.key == pygame.K_q:
                     self.show_quest_window = not self.show_quest_window
                     if self.show_quest_window:
@@ -2185,6 +2548,24 @@ class GameScreen:
                     return
                 return  # 확인창 외의 영역 클릭 시 창 닫기
             
+            # 인벤토리 아이템 사용/폐기 선택창
+            if self.pending_inventory_item:
+                if hasattr(self, 'inventory_use_button') and self.inventory_use_button.collidepoint(mouse_pos):
+                    # 사용 버튼
+                    self.use_potion(self.pending_inventory_item)
+                    self.pending_inventory_item = None
+                    return
+                elif hasattr(self, 'inventory_discard_button') and self.inventory_discard_button.collidepoint(mouse_pos):
+                    # 폐기 버튼
+                    if self.pending_inventory_item in self.inventory:
+                        item_name = self.inventory[self.pending_inventory_item]['name']
+                        del self.inventory[self.pending_inventory_item]
+                        self.save_inventory()
+                        self.add_notification(f"{item_name} 폐기됨", 2.0, (255, 100, 100))
+                    self.pending_inventory_item = None
+                    return
+                return  # 확인창 외의 영역 클릭 시 창 닫기
+            
             # 유물 사용 확인창
             if self.pending_artifact:
                 if hasattr(self, 'artifact_use_button') and self.artifact_use_button.collidepoint(mouse_pos):
@@ -2235,13 +2616,8 @@ class GameScreen:
                             else:
                                 self.open_lore_popup()
                         elif menu_id == 'dungeon':
-                            if self.active_popup in ['dungeon', 'dungeon_locked']:
-                                self.active_popup = None
-                            else:
-                                if self.scarecrow_level >= 100:
-                                    self.active_popup = 'dungeon'
-                                else:
-                                    self.active_popup = 'dungeon_locked'
+                            # 던전이 준비중이므로 메시지만 표시
+                            self.add_notification("던전 시스템을 준비중입니다.", 2.0, (255, 200, 100))
                         elif menu_id == 'conqueror':
                             if self.active_popup == 'conqueror':
                                 self.active_popup = None
@@ -2317,6 +2693,9 @@ class GameScreen:
                 # 선택된 장비 팝업 내 버튼 클릭 처리
                 if hasattr(self, 'equipment_enhance_button_rect') and self.equipment_enhance_button_rect.collidepoint(mouse_pos):
                     self.enhance_equipment()
+                    return
+                elif hasattr(self, 'equipment_enchant_button_rect') and self.equipment_enchant_button_rect.collidepoint(mouse_pos):
+                    self.enchant_equipment()
                     return
                 elif hasattr(self, 'equipment_option_close_rect') and self.equipment_option_close_rect.collidepoint(mouse_pos):
                     self.selected_equipment = None
@@ -2426,14 +2805,20 @@ class GameScreen:
                                 self.buy_skill(skill_id)
                                 return
                     
-                    # 포션 구매 버튼 클릭 (길게 누르기 처리)
+                    # 포션 구매 버튼 클릭 (일괄구매 처리)
                     if self.shop_category == 'potion' and hasattr(self, 'shop_potion_rects'):
-                        for potion_id, button_rect in self.shop_potion_rects.items():
-                            if button_rect.collidepoint(mouse_pos):
-                                self.potion_button_pressed = potion_id
-                                self.potion_button_hold_time = 0
-                                self.buy_potion(potion_id)  # 구매
-                                return
+                        for potion_id, count_buttons in self.shop_potion_rects.items():
+                            if isinstance(count_buttons, dict):
+                                # 새로운 일괄구매 버튼 (1개, 10개, 100개)
+                                for count, button_rect in count_buttons.items():
+                                    if button_rect.collidepoint(mouse_pos):
+                                        self.buy_potion_bulk(potion_id, count)
+                                        return
+                            else:
+                                # 구버전 호환성 (단일 버튼)
+                                if count_buttons.collidepoint(mouse_pos):
+                                    self.buy_potion(potion_id)
+                                    return
                 return  # 상점 팝업 외부 영역 클릭 시 이벤트 처리 종료
             
             if self.active_popup == 'dungeon':
@@ -2448,26 +2833,13 @@ class GameScreen:
             if self.active_popup == 'inventory':
                 # 인벤토리 팝업 내 버튼 클릭 처리
                 if hasattr(self, 'popup_rect') and self.popup_rect.collidepoint(mouse_pos):
-                    # 인벤토리 슬롯 클릭 (포션)
-                    slot_size = 80
-                    slots_per_row = 7
-                    popup_x = self.popup_rect.x
-                    popup_y = self.popup_rect.y
-                    y_offset = popup_y + 90
-                    
-                    items = list(self.inventory.items())
-                    for i, (item_id, item_data) in enumerate(items):
-                        row = i // slots_per_row
-                        col = i % slots_per_row
-                        
-                        slot_x = popup_x + 30 + col * (slot_size + 10)
-                        slot_y = y_offset + row * (slot_size + 25)
-                        
-                        slot_rect = pygame.Rect(slot_x, slot_y, slot_size, slot_size)
-                        if slot_rect.collidepoint(mouse_pos):
-                            # 슬롯 클릭: 포션 사용
-                            self.use_potion(item_id)
-                            return
+                    # 인벤토리 슬롯 클릭 - 아이템 선택창 표시
+                    if hasattr(self, 'inventory_slot_rects') and isinstance(self.inventory_slot_rects, list):
+                        for idx, (item_id, slot_rect) in enumerate(self.inventory_slot_rects):
+                            if slot_rect.collidepoint(mouse_pos):
+                                # 아이템 선택창 표시
+                                self.pending_inventory_item = item_id
+                                return
                 return  # 인벤토리 팝업 외부 영역 클릭 시 이벤트 처리 종료
             
             if self.active_popup == 'skill_shop':
@@ -2506,7 +2878,7 @@ class GameScreen:
                                     if self.equipped_skills[slot_idx]:
                                         self.equipped_skills[slot_idx] = None
                                         self.save_skills()
-                                        print(f"? 슬롯 {slot_idx + 1} 스킬 해제")
+                                        print(f"슬롯 {slot_idx + 1} 스킬 해제")
                                         return
                     
                     # 소유한 스킬 클릭 (드래그 시작 - 스킬 선택)
@@ -2531,54 +2903,79 @@ class GameScreen:
                 return  # 스킬 상점 팝업 외부 영역 클릭 시 이벤트 처리 종료
             
             if self.active_popup == 'conqueror':
-                # 유물 상태 버튼 클릭 처리
-                if hasattr(self, 'popup_rect') and self.popup_rect.collidepoint(mouse_pos):
-                    # HP/MP
-                    if hasattr(self, 'conqueror_hp_button_rect') and self.conqueror_hp_button_rect.collidepoint(mouse_pos):
-                        if self.available_conqueror_points > 0 and self.conqueror_hp < 100:  # 최대 100포인트 (체력 1000)
-                            self.conqueror_hp += 1  # 1포인트 증가
-                            self.player_max_hp += 10  # 체력 10 증가
-                            self.player_hp += 10
+                # 탭 클릭 처리
+                tabs = ['기본', '공격', '방어', '지원']
+                for tab_name in tabs:
+                    if hasattr(self, f'conqueror_tab_{tab_name}_rect'):
+                        tab_rect = getattr(self, f'conqueror_tab_{tab_name}_rect')
+                        if tab_rect.collidepoint(mouse_pos):
+                            self.conqueror_tab = tab_name
+                            self.popup_scroll_offset = 0
+                            return
+                
+                # 초기화 버튼 클릭 처리
+                if hasattr(self, 'conqueror_reset_button_rect') and self.conqueror_reset_button_rect.collidepoint(mouse_pos):
+                    # 체력/마력 감소 (정복자 포인트로 증가한 만큼)
+                    hp_decrease = self.conqueror_hp * 10
+                    mp_decrease = self.conqueror_mp * 5
+                    self.player_max_hp = max(10, self.player_max_hp - hp_decrease)
+                    self.player_max_mp = max(5, self.player_max_mp - mp_decrease)
+                    self.player_hp = min(self.player_hp, self.player_max_hp)
+                    self.player_mp = min(self.player_mp, self.player_max_mp)
+                    
+                    # 모든 정복자 스탯 초기화
+                    self.available_conqueror_points = self.total_conqueror_points_earned
+                    self.conqueror_hp = 0
+                    self.conqueror_mp = 0
+                    self.conqueror_strength = 0
+                    self.conqueror_thievery = 0
+                    self.conqueror_experience = 0
+                    self.conqueror_regeneration = 0
+                    self.conqueror_luck = 0
+                    self.conqueror_credit = 0
+                    self.conqueror_critical = 0
+                    self.conqueror_greed = 0
+                    self.conqueror_penetration = 0
+                    self.conqueror_resistance = 0
+                    self.conqueror_defense = 0
+                    self.conqueror_evasion = 0
+                    self.calculate_total_stats()
+                    self.save_all_data()
+                    return
+                
+                # 능력치 버튼 클릭 처리 - 모든 버튼을 하나의 리스트로 통합
+                all_stat_buttons = [
+                    ('hp', 'conqueror_hp', 1000, lambda: setattr(self, 'player_max_hp', self.player_max_hp + 10) or setattr(self, 'player_hp', self.player_hp + 10)),
+                    ('mp', 'conqueror_mp', 1000, lambda: setattr(self, 'player_max_mp', self.player_max_mp + 5) or setattr(self, 'player_mp', self.player_mp + 5)),
+                    ('strength', 'conqueror_strength', 500, None),
+                    ('thievery', 'conqueror_thievery', 500, None),
+                    ('experience', 'conqueror_experience', 500, None),
+                    ('regeneration', 'conqueror_regeneration', 10, None),
+                    ('luck', 'conqueror_luck', 10, None),
+                    ('credit', 'conqueror_credit', 10, None),
+                    ('critical', 'conqueror_critical', 10, None),
+                    ('greed', 'conqueror_greed', 10, None),
+                    ('penetration', 'conqueror_penetration', 10, None),
+                    ('resistance', 'conqueror_resistance', 100 if self.scarecrow_level > 500 else 10, None),
+                    ('defense', 'conqueror_defense', 100, None) if self.scarecrow_level > 1000 else None,
+                    ('evasion', 'conqueror_evasion', 40, None) if self.scarecrow_level > 1500 else None
+                ]
+                
+                # None 항목 제거 (레벨 조건 미충족 시)
+                all_stat_buttons = [item for item in all_stat_buttons if item is not None]
+                
+                for stat_id, stat_attr, max_points, extra_action in all_stat_buttons:
+                    button_attr = f'conqueror_{stat_id}_button_rect'
+                    if hasattr(self, button_attr) and getattr(self, button_attr).collidepoint(mouse_pos):
+                        current_value = getattr(self, stat_attr)
+                        if self.available_conqueror_points > 0 and current_value < max_points:
+                            setattr(self, stat_attr, current_value + 1)
                             self.available_conqueror_points -= 1
+                            if extra_action:
+                                extra_action()
                             self.calculate_total_stats()
                             self.save_all_data()
-                            return
-                    elif hasattr(self, 'conqueror_mp_button_rect') and self.conqueror_mp_button_rect.collidepoint(mouse_pos):
-                        if self.available_conqueror_points > 0 and self.conqueror_mp < 200:  # 최대 200포인트 (마나 1000)
-                            self.conqueror_mp += 1  # 1포인트 증가
-                            self.player_max_mp += 5  # 마나 5 증가
-                            self.player_mp += 5
-                            self.available_conqueror_points -= 1
-                            self.calculate_total_stats()
-                            self.save_all_data()
-                            return
-                    # 유물 상태 버튼 클릭 (근력, 도벽, 경험, 재생, 행운, 신용, 치명, 인색, 불굴, 저항)
-                    # 행운/치명/신용/인색/불굴/저항: 1포인트당 1% 증가, 최대 10% (관통만 0.5% 증가)
-                    # 근력/도벽/경험: 1포인트당 10 증가, 최대 1000 (100포인트)
-                    # 재생: 1포인트당 10 증가, 최대 100 (10포인트)
-                    percent_stats = ['luck', 'critical', 'credit', 'greed', 'penetration', 'resistance']  # 1% 증가 스탯
-                    stat_buttons = [
-                        ('strength', 'conqueror_strength', 100),  # (stat_id, attr, max_points) - 100포인트 = 근력 1000
-                        ('thievery', 'conqueror_thievery', 100),
-                        ('experience', 'conqueror_experience', 100),
-                        ('regeneration', 'conqueror_regeneration', 10),
-                        ('luck', 'conqueror_luck', 10),  # 10포인트 = 10%
-                        ('credit', 'conqueror_credit', 10),
-                        ('critical', 'conqueror_critical', 10),
-                        ('greed', 'conqueror_greed', 10),
-                        ('penetration', 'conqueror_penetration', 10),  # 관통: 최대 10포인트 = 10%
-                        ('resistance', 'conqueror_resistance', 10)  # 저항: 최대 10포인트 = 5%
-                    ]
-                    for stat_id, stat_attr, max_points in stat_buttons:
-                        button_attr = f'conqueror_{stat_id}_button_rect'
-                        if hasattr(self, button_attr) and getattr(self, button_attr).collidepoint(mouse_pos):
-                            current_value = getattr(self, stat_attr)
-                            if self.available_conqueror_points > 0 and current_value < max_points:
-                                setattr(self, stat_attr, current_value + 1)  # 1포인트 증가
-                                self.available_conqueror_points -= 1
-                                self.calculate_total_stats()
-                                self.save_all_data()
-                                return
+                        return  # 버튼을 찾았으면 처리 여부와 관계없이 종료
                 return  # 정복자 팝업 외부 영역 클릭 시 이벤트 처리 종료
             
             if self.active_popup == 'title':
@@ -2627,6 +3024,29 @@ class GameScreen:
                         self.attempt_enhancement()
                         return
                 return  # 강화 팝업 외부 영역 클릭 시 이벤트 처리 종료
+            
+            if self.active_popup == 'enchantment':
+                # 마법부여 닫기 버튼 클릭
+                if hasattr(self, 'enchantment_close_button_rect') and self.enchantment_close_button_rect.collidepoint(mouse_pos):
+                    self.active_popup = None
+                    return
+                
+                # 팝업 내부 클릭 여부
+                if hasattr(self, 'popup_rect') and self.popup_rect.collidepoint(mouse_pos):
+                    # 속성 선택 버튼 클릭
+                    if hasattr(self, 'enchant_stat_rects'):
+                        for stat, stat_rect in self.enchant_stat_rects.items():
+                            if stat_rect.collidepoint(mouse_pos):
+                                self.enchantment_system.selected_stat = stat
+                                return
+                    
+                    # 마법부여 시도 버튼 클릭
+                    if hasattr(self, 'enchantment_button_rect') and self.enchantment_button_rect.collidepoint(mouse_pos):
+                        if self.enchantment_system.get_magic_stone_count() > 0 and self.enchantment_system.selected_stat:
+                            success, msg = self.enchantment_system.attempt_enchant()
+                            self.add_notification(msg, 3.0, (100, 255, 100) if success else (255, 100, 100))
+                        return
+                return  # 마법부여 팝업 외부 영역 클릭 시 이벤트 처리 종료
             
             if self.active_popup == 'build':
                 # 빌드 팝업 클릭
@@ -2711,7 +3131,7 @@ class GameScreen:
                 self.chat_system.chat_input_active = False
                 return
             
-            # �⼮üũ ��ư Ŭ��
+            # 출석 체크 버튼 클릭
             if hasattr(self, 'attendance_button_rect') and self.attendance_button_rect.collidepoint(mouse_pos):
                 self.check_attendance()
                 return
@@ -2722,13 +3142,18 @@ class GameScreen:
                     self.open_black_merchant_shop()
                     return
             
-            # 허수아비 클릭
-            if self.scarecrow_rect.collidepoint(mouse_pos):
+            # 허수아비 클릭 (팝업이 없을 때만)
+            if not self.active_popup and self.scarecrow_rect.collidepoint(mouse_pos):
                 self.click_scarecrow()
             
             # 자동 사냥 버튼 클릭
             if hasattr(self, 'auto_hunt_button_rect') and self.auto_hunt_button_rect.collidepoint(mouse_pos):
-                self.toggle_auto_hunt()
+                # 레벨 1000 이상 시에만 작동
+                if self.player_level >= 1000:
+                    self.toggle_auto_hunt()
+                else:
+                    # 레벨 부족 알림
+                    self.floating_messages.append(('레벨 1000 이상 필요', self.width // 2 - 80, 300, 2.0, (255, 100, 100)))
             
             # 장비 슬롯 클릭 (장비 해제 용)
             if hasattr(self, 'equipment_slot_rects'):
@@ -2763,7 +3188,7 @@ class GameScreen:
                                     # 스킬 해제
                                     self.equipped_skills[slot_idx] = None
                                     self.save_skills()
-                                    print(f"? 스킬 {slot_idx + 1} 해제")
+                                    print(f"스킬 {slot_idx + 1} 해제")
                                     return
                 return
             
@@ -2793,6 +3218,24 @@ class GameScreen:
             if self.potion_button_pressed is not None:
                 self.potion_button_pressed = None
                 self.potion_button_hold_time = 0
+            
+            # 인벤토리 아이템 드래그 종료
+            if self.dragging_item is not None:
+                mouse_pos = pygame.mouse.get_pos()
+                # 드롭 위치 확인
+                if hasattr(self, 'inventory_slot_rects') and isinstance(self.inventory_slot_rects, list):
+                    for idx, (target_item_id, slot_rect) in enumerate(self.inventory_slot_rects):
+                        if slot_rect.collidepoint(mouse_pos):
+                            # 위치 교환
+                            self.swap_inventory_items(self.dragging_item_index, idx)
+                            break
+                    else:
+                        # 슬롯 밖에 드롭 시 아이템 사용
+                        if self.active_popup == 'inventory':
+                            self.use_potion(self.dragging_item)
+                
+                self.dragging_item = None
+                self.dragging_item_index = None
         
         return None
     
@@ -2821,20 +3264,10 @@ class GameScreen:
         
         if is_taunt_scarecrow or has_taunt_debuff:
             taunt_msg = random.choice(self.taunt_messages)
-            self.add_notification(f"[허수아비] {taunt_msg}", 2.0, (255, 200, 100))
-            print(f"[허수아비] {taunt_msg}")
+            self.add_notification(f"[조롱] {taunt_msg}", 2.0, (255, 200, 100))
+            print(f"[조롱] {taunt_msg}")
         
         self.total_clicks += 1
-        # 클릭 애니메이션 초기화
-        # self.click_animation_timer = 0.3
-        # self.click_scale = 0.85
-        # self.click_rotation = random.choice([-8, 8])
-        
-        # 화면 흔들기 초기화
-        # self.screen_shake_intensity = 5
-        
-        # 히트 플래시 초기화
-        # self.hit_flash_timer = 0.1
         
         # 허수아비 클릭 이벤트 처리 (CombatSystem과 연동)
         
@@ -2846,7 +3279,9 @@ class GameScreen:
             gold_gain = thievery_bonus * 2
             if gold_gain > 0:
                 self.gold = int(self.gold + gold_gain)
-                self.floating_messages.append((f"+{gold_gain:,} 골드 (황금의x2)", self.width // 2 - 100, 180, 1.5, (255, 215, 0)))
+                # 100 골드 이상일 때만 메시지 표시 (성능 최적화)
+                if gold_gain >= 100 and self.total_clicks % 5 == 0:
+                    self.floating_messages.append((f"+{gold_gain:,} 골드 (황금의x2)", self.width // 2 - 100, 180, 1.5, (255, 215, 0)))
                 self.pending_gold_quest += int(gold_gain)
         elif thievery_bonus > 0:
             self.gold = int(self.gold + thievery_bonus)
@@ -2857,14 +3292,33 @@ class GameScreen:
             self.db.update_quest_progress(self.user['id'], 'earn_gold', 'gold', self.pending_gold_quest)
             self.pending_gold_quest = 0
         
+        # [신정군주] 교리 독점: 0.1% 확률로 다이아 1 + 신앙 숙련도당 0.1% 증가 (최대 1%)
+        if self.character_job == '신정군주':
+            faith_data = self.job_proficiency.get('faith', {})
+            faith_level = faith_data.get('level', 0) if isinstance(faith_data, dict) else 0
+            diamond_chance = min(0.1 + faith_level * 0.1, 1.0)  # 최대 1%
+            if random.random() * 100 < diamond_chance:
+                self.diamond += 1
+                if self.total_clicks % 5 == 0:  # 메시지 표시 빈도 감소
+                    self.floating_messages.append(("+1 다이아 (교리 독점)", self.width // 2 - 100, 180, 1.5, (100, 200, 255)))
+        
         # 데미지 
         damage = self.player_attack
+        
+        # [성기사] 서약의 검: 허수아비 클릭 피해 5% 증가 + 신앙 숙련도당 1% 증가
+        if self.character_job == '성기사':
+            faith_data = self.job_proficiency.get('faith', {})
+            faith_level = faith_data.get('level', 0) if isinstance(faith_data, dict) else 0
+            damage_bonus = 5 + faith_level  # 5% + 숙련도 Lv당 1%
+            damage = int(damage * (1 + damage_bonus / 100))
         
         # [마녀] 증폭: 마법 공격력 20% 증가
         if self.magic_amplify_buff:
             damage = int(damage * 1.2)
             self.magic_amplify_buff = False
-            self.floating_messages.append(("마법 증폭!", self.width // 2 - 100, 220, 1.5, (200, 150, 255)))
+            # 10회마다만 메시지 표시 (성능 최적화)
+            if self.total_clicks % 10 == 0:
+                self.floating_messages.append(("마법 증폽!", self.width // 2 - 100, 220, 1.5, (200, 150, 255)))
         
         # [사냥꾼] 본능: 사냥꾼 직업 특성/버프 효과 처리
         
@@ -2874,7 +3328,9 @@ class GameScreen:
             if self.wild_instinct_counter >= 10:
                 damage = int(damage * 2)
                 self.wild_instinct_counter = 0
-                self.floating_messages.append(("야생 본능!", self.width // 2 - 100, 220, 1.5, (50, 200, 50)))
+                # 50% 확률로만 메시지 표시 (성능 최적화)
+                if random.random() < 0.5:
+                    self.floating_messages.append(("야생 본능!", self.width // 2 - 100, 220, 1.5, (50, 200, 50)))
         
         # 스킬 효과 적용
         self.apply_skill_effects_on_attack()
@@ -2887,14 +3343,18 @@ class GameScreen:
         # [마녀]
         if self.character_job == '마녀' and random.random() < 0.05:
             damage = int(self.scarecrow_max_hp * 0.1)
-            self.floating_messages.append(("마녀!", self.width // 2 - 100, 220, 1.5, (150, 0, 150)))
+            # 메시지 표시 빈도 감소 (성능 최적화)
+            if self.total_clicks % 3 == 0:
+                self.floating_messages.append(("마녀!", self.width // 2 - 100, 220, 1.5, (150, 0, 150)))
         
         # [마녀] 치명타 강화: 치명타 확률 증가 (5% 확률로 데미지 1.5배)
         if self.character_job in ['마녀', '마녀']:
             if random.random() < 0.05:
                 # 치명타/마법 공격 강화 (데미지 1.5배)
                 damage = int(damage * 1.5)
-                self.floating_messages.append(("치명타 강화!", self.width // 2 - 100, 220, 1.5, (255, 215, 0)))
+                # 메시지 표시 빈도 감소 (성능 최적화)
+                if self.total_clicks % 5 == 0:
+                    self.floating_messages.append(("치명타 강화!", self.width // 2 - 100, 220, 1.5, (255, 215, 0)))
         
         # 치명타 확률 계산 (기본 확률 포함)
         critical_chance = self.total_critical
@@ -2903,8 +3363,8 @@ class GameScreen:
         if self.has_skill('critical_boost'):
             critical_chance += 10
         
-        # [�нú�] �û�: 치명타 확률 5% 증가
-        if self.character_job == '�û�':
+        # [마녀] 치명타 확률 5% 증가
+        if self.character_job == '마녀':
             critical_chance += 5
         
         # 혼돈 디버프: 치명타 확률 0%
@@ -2926,12 +3386,6 @@ class GameScreen:
             else:
                 damage = damage * 2  # 기본: 2배
             
-            # 치명타시 흔들림 효과
-            # self.screen_shake_intensity = 15
-            # self.hit_flash_timer = 0.25
-            # self.click_scale = 0.7
-            # self.click_rotation = random.choice([-15, 15])
-            
             # 치명타 상태 확인 및 CombatSystem 호출 (추가 예정)
         
         # 특수 허수아비 효과 적용
@@ -2945,33 +3399,51 @@ class GameScreen:
                 self.player_hp = max(0, self.player_hp - reflect_damage)
                 self.update_top_info()
         
-        # ����ƺ� ���� ���� (���� 100 �ʰ� ��)
+        # 레벨 300 이상: 허수아비 회피 체크
+        if self.scarecrow_level >= 300 and self.scarecrow_evasion > 0:
+            if random.random() * 100 < self.scarecrow_evasion:
+                # 회피 성공
+                self.floating_messages.append(('회피!', self.scarecrow_rect.centerx - 30, self.scarecrow_rect.top - 20, 1.5, (255, 255, 100)))
+                return
+        
+        # 허수아비 방어력 적용 (최소 1)
         damage = max(1, damage - self.scarecrow_defense)
         
-        # �Ӽ� ������ ���� ���� (���� 200 ����)
+        # 원소 속성에 따른 데미지 배율 적용 (기본 1.0)
         element_multiplier = self.calculate_element_damage_multiplier()
         damage = int(damage * element_multiplier)
         
-        # ����ƺ� ����
+        # 허수아비 체력 감소
         self.scarecrow_hp -= damage
         self.scarecrow_clicked = True
-        self.click_animation_timer = 10
+        # 애니메이션 타이머 단축 (성능 최적화)
+        self.click_animation_timer = 3
         
-        # Ư�� ����ƺ� ��ȭ Ȯ�� (�Ϲ� ����ƺ��� ����, 1% Ȯ��)
+        # 레벨 300 이상: SP 증가 및 반격
+        if self.scarecrow_level >= 300:
+            # SP 증가 (타격당할 때마다 1 증가)
+            self.scarecrow_sp = min(self.scarecrow_max_sp, self.scarecrow_sp + 1)
+            
+            # SP가 10이 되면 플레이어 공격
+            if self.scarecrow_sp >= 10:
+                self.scarecrow_counter_attack()
+        
+        # 특수 허수아비 진화 확인 (기본 허수아비에서 1% 확률)
         if not self.is_special_scarecrow and random.random() < 0.01:
             self.evolve_to_special_scarecrow()
         
-        # 충격파� �ؽ�Ʈ �߰� (����ƺ� ���� ǥ��, ��ħ ������ ���� ���� ��ġ)
+        # 충격파 텍스트 추가 (데미지 텍스트 표시, 위치 랜덤으로 약간 이동)
         damage_x = self.scarecrow_rect.centerx + random.randint(-40, 40)
         damage_y = self.scarecrow_rect.top + random.randint(-30, -10)
-        # ġ��Ÿ �� Ư�� ǥ��: [damage, x, y, timer, is_critical]
-        self.damage_texts.append([damage, damage_x, damage_y, 60, is_critical])  # 60������ ���� ǥ��
+        # 충격파 텍스트 데이터 형식: [damage, x, y, timer, is_critical]
+        self.damage_texts.append([damage, damage_x, damage_y, 60, is_critical])  # 60프레임 동안 표시
         
-        # Ÿ���� ���
+        # 히트 사운드 재생
         if self.hit_sound and self.sfx_enabled:
+            self.hit_sound.set_volume(self.sfx_volume)
             self.hit_sound.play()
         
-        # 유물 상태 ��ų
+        # 생명력 흡수 효과 적용
         life_drain_amount = 0
         if self.has_skill('life_drain'):
             life_drain_amount += int(damage * 0.05)
@@ -2979,16 +3451,16 @@ class GameScreen:
         if life_drain_amount > 0:
             self.player_hp = min(self.player_max_hp, self.player_hp + life_drain_amount)
         
-        # [�нú�] ������: ���� ���� (�������� 2%��ŭ ���� ȸ��)
-        if self.character_job == '������':
+        # [마녀] 마나 회복: 데미지의 2% 만큼 마나 회복 (동적 효과)
+        if self.character_job == '마녀':
             mana_drain = int(damage * 0.02)
             self.player_mp = min(self.player_max_mp, self.player_mp + mana_drain)
         
-        # �÷��̾� ��� üũ
+        # 플레이어 사망 여부 확인
         if self.player_hp <= 0 and not self.is_dead:
             self.player_death()
         
-        # ����ƺ� ����
+        # 허수아비 사망 여부 확인
         if self.scarecrow_hp <= 0:
             self.defeat_scarecrow()
     
@@ -3032,7 +3504,8 @@ class GameScreen:
             self.active_hit_animations.append([hit_x, hit_y, 0, 0.0, self.mercenary_hit_frames, self.mercenary_hit_speed])
         
         # 사냥꾼 히트 사운드 재생
-        if hasattr(self, 'mercenary_hit_sound') and self.mercenary_hit_sound:
+        if hasattr(self, 'mercenary_hit_sound') and self.mercenary_hit_sound and self.sfx_enabled:
+            self.mercenary_hit_sound.set_volume(self.sfx_volume)
             self.mercenary_hit_sound.play()
         
         # 충격파 텍스트 추가 (사냥꾼 이름 표시, 데미지 텍스트 위치)
@@ -3082,7 +3555,7 @@ class GameScreen:
         # [2단계] 특수 허수아비 디버프 적용 (처치 시)
         if self.is_special_scarecrow and hasattr(self, 'pending_debuff') and self.pending_debuff:
             # 특수 디버프 발동 알림
-            self.add_notification(f"?? {self.scarecrow_prefix} 디버프 발동!", 3.0, (255, 200, 0))
+            self.add_notification(f"{self.scarecrow_prefix} 디버프 발동!", 3.0, (255, 200, 0))
             debuff = self.pending_debuff
             debuff_type = debuff['type']
             debuff_value = debuff['value']
@@ -3092,9 +3565,9 @@ class GameScreen:
             if debuff_type == 'curse_damage':
                 curse_damage = int(self.player_max_hp * (debuff_value / 100))
                 self.player_hp = max(1, self.player_hp - curse_damage)
-                self.add_notification(f"?? 혼돈 디버프 발동! -{curse_damage} HP", 4.0, (150, 0, 200))
+                self.add_notification(f"혼돈 디버프 발동! -{curse_damage} HP", 4.0, (150, 0, 200))
                 self.floating_messages.append((f"-{curse_damage} HP (혼돈!)", self.width // 2 - 100, 200, 2.0, (150, 0, 200)))
-                print(f"?? 혼돈 디버프 발동! 현재 체력 {debuff_value}% ({curse_damage} HP) 감소!")
+                print(f"혼돈 디버프 발동! 현재 체력 {debuff_value}% ({curse_damage} HP) 감소!")
                 if self.player_hp <= 0:
                     self.player_death()
             
@@ -3102,16 +3575,16 @@ class GameScreen:
             elif debuff_type == 'poison_damage':
                 poison_damage = int(self.player_max_mp * (debuff_value / 100))
                 self.player_mp = max(0, self.player_mp - poison_damage)
-                self.add_notification(f"?? 독 디버프 발동! -{poison_damage} MP", 4.0, (100, 200, 100))
+                self.add_notification(f"독 디버프 발동! -{poison_damage} MP", 4.0, (100, 200, 100))
                 self.floating_messages.append((f"-{poison_damage} MP (독!)", self.width // 2 - 100, 200, 2.0, (100, 200, 100)))
-                print(f"?? 독 디버프 발동! 현재 마나 {debuff_value}% ({poison_damage} MP) 감소!")
+                print(f"독 디버프 발동! 현재 마나 {debuff_value}% ({poison_damage} MP) 감소!")
             
             # 지속 피해 디버프 발동
             elif debuff_type == 'damage_over_time':
                 self.player_debuffs[debuff_type] = debuff_value
                 self.debuff_timer = duration
-                self.add_notification(f"?? {debuff['description']}", 4.0, (255, 100, 100))
-                print(f"?? {self.scarecrow_prefix} 지속 피해 디버프 발동! {debuff['description']} ({duration}초)")
+                self.add_notification(f"{debuff['description']}", 4.0, (255, 100, 100))
+                print(f"{self.scarecrow_prefix} 지속 피해 디버프 발동! {debuff['description']} ({duration}초)")
             
             # 기타 특수 디버프 적용 (유물 상태 반영)
             else:
@@ -3119,17 +3592,20 @@ class GameScreen:
                 if duration > 0:
                     # 시간제한 있음
                     self.permanent_debuffs[debuff_type] = {'value': debuff_value, 'timer': duration}
-                    self.add_notification(f"?? {debuff['description']}", 4.0, (255, 150, 0))
+                    self.add_notification(f"{debuff['description']}", 4.0, (255, 150, 0))
                     print(f"{self.scarecrow_prefix} 특수 디버프 발동! {debuff['description']} ({duration}초)")
                 else:
                     # 영구 지속
                     self.permanent_debuffs[debuff_type] = {'value': debuff_value, 'timer': -1}
-                    self.add_notification(f"?? {debuff['description']}", 4.0, (255, 100, 0))
+                    self.add_notification(f"{debuff['description']}", 4.0, (255, 100, 0))
                     print(f"{self.scarecrow_prefix} 특수 디버프 발동! {debuff['description']} (영구 지속 상태)")
                 
                 # 디버프 상태에 따른 추가 효과
                 if debuff_type == 'taunt':
                     self.current_taunt = random.choice(self.taunt_messages)
+                    # 도발 메시지를 알림으로 표시
+                    self.add_notification(f"[조롱] {self.current_taunt}", 4.0, (255, 150, 50))
+                    print(f"[조롱의 허수아비] {self.current_taunt}")
                 
                 # 혼돈 디버프
                 if debuff_type == 'chaos_random_damage':
@@ -3145,9 +3621,11 @@ class GameScreen:
         gold_earned = base_gold + exp_bonus
         
         # [직업] 골드 획득 보너스 적용
-        if self.character_job == '현자':
+        if self.character_job == '권력가':
             gold_earned = int(gold_earned * 1.2)  # 20% 증가
-        elif self.character_job in ['재주', '매력']:
+        elif self.character_job == '흑막':
+            gold_earned = int(gold_earned * 1.15)  # 15% 증가
+        elif self.character_job == '부패자':
             gold_earned = int(gold_earned * 1.15)  # 15% 증가
         
         # 골드 감소 디버프 적용
@@ -3189,6 +3667,11 @@ class GameScreen:
             hp_bonus += 1
             mp_bonus += 1
         
+        # [직업] 영혼술사 패시브: 허수아비 격파시 최대 체력과 마나 +1 추가
+        if self.character_job == '영혼술사':
+            hp_bonus += 1
+            mp_bonus += 1
+        
         self.player_max_hp += hp_bonus
         self.player_max_mp += mp_bonus
         self.player_hp = min(self.player_hp + hp_bonus, self.player_max_hp)  # 플레이어 체력 + 보너스 + 최대체력
@@ -3217,13 +3700,39 @@ class GameScreen:
             extra_levels = (self.scarecrow_level - 155) // 5
             self.scarecrow_defense = base_defense + extra_levels
         
+        # 방어력이 플레이어 근력의 70%를 초과하지 않도록 제한
+        max_defense = max(1, int(self.total_strength * 0.7))
+        self.scarecrow_defense = min(self.scarecrow_defense, max_defense)
+        
         # 부활 비용
         self.revive_cost = 1000
         
         # 10레벨마다 특수 허수아비 출현 또는 5% 확률로 특별 허수아비 출현
-        if self.scarecrow_level % 10 == 0 or random.random() < 0.05:
-            self.scarecrow_system.create_special_scarecrow()
+        # 단, 이미 특수 허수아비인 경우 다음은 일반 허수아비로 생성
+        if not self.is_special_scarecrow and (self.scarecrow_level % 10 == 0 or random.random() < 0.05):
+            special_data = self.monster_data.get_special_scarecrow(self.scarecrow_level)
+            if special_data:
+                self.is_special_scarecrow = True
+                self.special_ability = special_data.get('ability_type')
+                self.scarecrow_prefix = special_data.get('prefix', '')
+                # 특수 허수아비 이미지 로드
+                image_path = special_data.get('image_path', 'images/scarecrow_special.png')
+                try:
+                    special_image = pygame.image.load(get_resource_path(image_path)).convert_alpha()
+                    special_image = pygame.transform.scale(special_image, (280, 280))
+                    self.current_special_image = special_image
+                    self.scarecrow_scaled_cache = None
+                except Exception as e:
+                    print(f"특수 허수아비 이미지 로드 실패: {image_path}, {e}")
+                    self.current_special_image = self.scarecrow_special_image
+            else:
+                self.is_special_scarecrow = False
+                self.special_ability = None
+                self.scarecrow_prefix = ""
+                self.current_special_image = None
+                self.scarecrow_scaled_cache = None
         else:
+            # 이미 특수 허수아비였으면 다음은 일반 허수아비로
             self.is_special_scarecrow = False
             self.special_ability = None
             self.scarecrow_prefix = ""
@@ -3237,11 +3746,16 @@ class GameScreen:
             self.scarecrow_element = None
             self.scarecrow_resistances = {key: 0 for key in self.scarecrow_resistances}
         
-        # 정복자 포인트 획득 (레벨 100마다 1포인트씩 증가)
+        # 300레벨 이상 허수아비 능력치 계산
+        if self.scarecrow_level >= 300:
+            self.calculate_scarecrow_stats()
+            self.scarecrow_sp = 0
+            self.scarecrow_max_sp = 10
+        
+        # 정복자 포인트 획득 (레벨 100부터 레벨당 1포인트씩 증가)
         if self.scarecrow_level >= 100:
             self.available_conqueror_points += 1
             self.total_conqueror_points_earned += 1
-            print(f"정복자 포인트 획득! (현재: {self.available_conqueror_points})")
         
         # 특수 허수아비 업적 진행
         if self.is_special_scarecrow:
@@ -3249,6 +3763,9 @@ class GameScreen:
         
         # 업적 확인
         self.check_achievements()
+        
+        # 직업별 숙련도 경험치 획득 (빌드로 선택한 각 직업에 대해)
+        self.gain_job_proficiency()
         
         # UI 업데이트
         self.update_top_info()
@@ -3263,6 +3780,13 @@ class GameScreen:
         
         self.is_dead = True
         self.player_hp = 0
+        
+        # 부활의 시약 자동사용 체크
+        if 'reagent_potion_01' in self.inventory:
+            potion = self.inventory['reagent_potion_01']
+            if potion.get('auto_use', False) and potion['count'] > 0:
+                self.use_potion('reagent_potion_01')
+                return  # 부활했으므로 사망 처리 중단
         
         # 플레이어 디버프 초기화
         self.player_debuffs = {
@@ -3293,6 +3817,87 @@ class GameScreen:
         # UI 업데이트
         self.update_top_info()
         self.calculate_total_stats()
+    
+    def calculate_scarecrow_stats(self):
+        """허수아비 능력치 계산 및 이미지 로드"""
+        # MonsterData에서 허수아비 데이터 가져오기
+        scarecrow_stats = self.monster_data.get_scarecrow_stats(self.scarecrow_level)
+        
+        # 능력치 적용
+        self.scarecrow_attack = scarecrow_stats.get('attack', 0)
+        self.scarecrow_critical = scarecrow_stats.get('critical', 0)
+        self.scarecrow_evasion = scarecrow_stats.get('evasion', 0)
+        self.scarecrow_max_sp = scarecrow_stats.get('sp_max', 10)
+        
+        # 이미지 로드
+        image_path = scarecrow_stats.get('image_path', 'images/scarecrow.png')
+        try:
+            new_image = pygame.image.load(get_resource_path(image_path)).convert_alpha()
+            new_image = pygame.transform.scale(new_image, (280, 280))
+            self.scarecrow_image = new_image
+            self.scarecrow_scaled_cache = None  # 캐시 초기화
+        except Exception as e:
+            print(f"허수아비 이미지 로드 실패: {image_path}, {e}")
+    
+    def scarecrow_counter_attack(self):
+        """허수아비 반격 (SP 10 모으면 10 소모하고 1회 공격)"""
+        if self.scarecrow_level < 300 or self.is_dead:
+            return
+        
+        # SP 10 소모
+        sp_cost = 10
+        if self.scarecrow_sp < sp_cost:
+            return
+        
+        self.scarecrow_sp -= sp_cost
+        
+        # 허수아비 공격력 계산
+        base_damage = self.scarecrow_attack
+        
+        # 치명타 체크
+        is_critical = random.random() * 100 < self.scarecrow_critical
+        if is_critical:
+            base_damage = int(base_damage * 2.0)
+        
+        # 플레이어 회피 체크 (레벨 1500+)
+        if self.scarecrow_level > 1500 and self.conqueror_evasion > 0:
+            evasion_chance = self.conqueror_evasion * 0.5  # 1포인트당 0.5%
+            if random.random() * 100 < evasion_chance:
+                # 회피 성공
+                self.floating_messages.append(('회피!', self.width // 2 - 30, self.height // 2 - 50, 1.5, (100, 255, 100)))
+                self.scarecrow_sp = 0  # SP는 소모되지만 데미지는 없음
+                return
+        
+        # 플레이어 방어도 적용 (레벨 1000+)
+        defense_value = 0
+        if self.scarecrow_level > 1000 and self.conqueror_defense > 0:
+            defense_value = self.conqueror_defense * 10  # 1포인트당 10 방어
+        
+        final_damage = max(1, int(base_damage * 0.9) - defense_value)
+        
+        # [성흔술사] 각인된 성흔: 허수아비에게 받는 피해 5% 감소 + 신앙 숙련도당 1% 증가
+        if self.character_job == '성흔술사':
+            faith_proficiency = self.job_proficiency.get('faith', 0)
+            damage_reduction = 5 + faith_proficiency  # 5% + 숙련도 Lv당 1%
+            final_damage = int(final_damage * (1 - damage_reduction / 100))
+            final_damage = max(1, final_damage)  # 최소 1 데미지
+        
+        # 플레이어 피해
+        self.player_hp -= final_damage
+        
+        # 데미지 텍스트 표시
+        damage_x = self.width // 2 + random.randint(-40, 40)
+        damage_y = self.height // 2 + random.randint(-30, -10)
+        color = (255, 100, 100) if is_critical else (255, 150, 150)
+        self.damage_texts.append([final_damage, damage_x, damage_y, 60, is_critical])
+        
+        # 플로팅 메시지
+        msg = f"허수아비 반격! {final_damage}"
+        self.floating_messages.append((msg, self.width // 2 - 100, self.height // 2 - 50, 2.0, (255, 100, 100)))
+        
+        # 플레이어 사망 체크
+        if self.player_hp <= 0 and not self.is_dead:
+            self.player_death()
     
     def revive_player(self):
         """플레이어 부활"""
@@ -3332,7 +3937,7 @@ class GameScreen:
             
             # UI 업데이트
             self.update_top_info()
-        # 무료 부활 시간이 경과한 경우 부활
+        # 무료 부활 시간이 경과한 경우 자동으로 부활
         elif self.death_timer >= self.free_revive_time:
             # 플레이어 부활 처리
             self.is_dead = False
@@ -3356,6 +3961,9 @@ class GameScreen:
             
             # UI 업데이트
             self.update_top_info()
+            
+            # 자동 부활 알림
+            self.add_notification("무료 부활!", 3.0, (150, 255, 150))
         else:
             # 무료 부활 시간 표시
             remaining_time = self.free_revive_time - self.death_timer
@@ -3384,11 +3992,8 @@ class GameScreen:
         self.scarecrow_system.evolve_to_special_scarecrow()
     
     def add_notification(self, text, duration=3.0, color=(255, 255, 255)):
-        """알림 추가 (NanumGothic 폰트만 정상적으로 표시)"""
-        # 폰트 이름 변경 (NanumGothic 폰트 이름을 정확하게 지정)
-        import re
-        # 폰트 문제로 인해 한글 및 특수문자만 허용
-        text = re.sub(r'[^!@#$%^&*()_+\-=\[\]{};\':"\\|,.<>/?~`\[\]]', '', text)
+        """알림 추가"""
+        # 텍스트 그대로 사용 (한글, 영문, 숫자, 특수문자 모두 표시)
         self.notifications.append((text, duration, color))
     
     def activate_lucky_guy(self):
@@ -3570,16 +4175,21 @@ class GameScreen:
             # 능력치 : experience 경험 / thievery 도벽 / regeneration 재생 / greed 인색 / luck 행운 / strength 근력 / penetration 불굴 / critical 치명
             # 직업 : 마녀, 현자, 궁사, 암살자, 마법사, 사냥꾼, 음유시인, 영혼술사, 흑마법사, 야만전사, 권력가, 흑막, 선동가, 부패자, 독재자
             # 빌드 : 재주, 매력, 지혜, 명중, 기교, 용기(불가), 신앙(불가), 정치, 주술(불가), 기적
-            '마녀': {'experience': 100, 'thievery': 100},
-            '현자': {'regeneration': 100, 'greed': 100},
-            '궁사': {'regeneration': 100, 'luck': 5},
-            '암살자': {'strength': 100, 'penetration': 5},
-            '마법사': {'strength': 50, 'regeneration': 30},
-            '사냥꾼': {'experience': 80, 'critical': 10},
-            '음유시인': {'thievery': 60, 'greed': 30, 'luck': 5},
-            '영혼술사': {'strength': 40, 'critical': 15, 'thievery': 30},
-            '흑마법사': {'regeneration': 80, 'strength': 30, 'penetration': 5},
-            '야만전사': {'experience': 60, 'regeneration': 40, 'luck': 10}
+            '마녀': {'critical': 3},  # 치명타 발동시 다음 공격 데미지 20% 증가 (동적 효과), 치명타 확률 3% 증가
+            '현자': {'experience': 100, 'thievery': 100},
+            '궁사': {'critical': 5},  # 치명타 확률 5% 증가, 치명타 배율 2배 증가 (배율은 동적 처리)
+            '암살자': {},  # 3% 확률로 즉사 공격 (동적 효과, 최대 체력의 5%)
+            '권력가': {},  # 상점 10% 할인, 폐기 골드 10% 추가, 골드 획득 20% 증가 (동적 효과)
+            '마법사': {'regeneration': 50},  # 공격시 데미지의 2% 만큼 마나 회복 (동적 효과), 재생 50 증가
+            '사냥꾼': {'strength': 50},  # 매 10타마다 다음 공격 2배 데미지 (동적 효과), 근력 50 증가
+            '음유시인': {'regeneration': 100, 'greed': 100},
+            '흑막': {},  # 골드 획득 15% 증가 + 모든 능력치 5% 증가 (동적 효과)
+            '영혼술사': {'strength': 80, 'critical': 3},  # 허수아비 격파시 최대 체력과 마나 +1 추가 (동적 효과), 근력 80, 치명타 3% 증가
+            '흑마법사': {'regeneration': 100, 'luck': 5},
+            '선동가': {'experience': 15, 'thievery': 50},  # 공격시 5% 확률로 데미지 1.5배 (동적), 경험치 15% 증가, 도벽 50 증가
+            '야만전사': {'penetration': 5, 'strength': 100},
+            '부패자': {'critical': 5},  # 골드 획득 15% 증가 (동적), 치명타 5% 증가
+            '독재자': {}  # 공격시 5% 확률로 데미지 1.5배 (동적), 공격력 10% 증가 (동적)
         }
         
         if self.character_job in job_passive_stats:
@@ -3633,6 +4243,24 @@ class GameScreen:
         self.total_critical = self.critical
         self.total_greed = self.greed
         self.total_penetration = self.penetration
+        self.total_resistance = getattr(self, 'resistance', 0)
+        
+        # [직업] 흑막 패시브: 모든 능력치 5% 증가
+        if self.character_job == '흑막':
+            self.total_strength = int(self.total_strength * 1.05)
+            self.total_thievery = int(self.total_thievery * 1.05)
+            self.total_experience = int(self.total_experience * 1.05)
+            self.total_regeneration = int(self.total_regeneration * 1.05)
+            self.total_luck = int(self.total_luck * 1.05)
+            self.total_credit = int(self.total_credit * 1.05)
+            self.total_critical = int(self.total_critical * 1.05)
+            self.total_greed = int(self.total_greed * 1.05)
+            self.total_penetration = int(self.total_penetration * 1.05)
+            self.total_resistance = int(self.total_resistance * 1.05)
+        
+        # [직업] 독재자 패시브: 공격력 10% 증가
+        if self.character_job == '독재자':
+            self.player_attack = int(self.player_attack * 1.1)
         
         # 플레이어 사망 여부에 따른 공격력 최종 계산
         if not self.is_dead:
@@ -3715,7 +4343,7 @@ class GameScreen:
                 'main_weapon': '주무기', 'sub_weapon': '보조무기'
             }
     
-    def generate_equipment_rarity(self):
+    def generate_equipment_rarity(self, box_level=1):
         """장비 등급 생성 (DB에서 확인, 희귀도/드롭확률/최소-최대 스탯 배율 등)"""
         try:
             cursor = self.db.connection.cursor(dictionary=True)
@@ -3732,13 +4360,42 @@ class GameScreen:
                 # DB에서 데이터가 없을 경우 기본값
                 return 'uncommon', (150, 150, 150), 1.0
             
+            # 골드 상자 레벨에 따른 하위 등급 제외
+            excluded_rarities = []
+            if box_level >= 2:
+                excluded_rarities.append('common')  # Lv2: 커먼 제외
+            if box_level >= 3:
+                excluded_rarities.append('uncommon')  # Lv3: 언커먼 제외
+            if box_level >= 4:
+                excluded_rarities.append('rare')  # Lv4: 레어 제외
+            if box_level >= 5:
+                excluded_rarities.append('epic')  # Lv5: 에픽 제외
+            
+            # 제외된 등급 필터링
+            filtered_rarities = [r for r in rarities if r['rarity_key'] not in excluded_rarities]
+            
+            if not filtered_rarities:
+                filtered_rarities = rarities  # 모두 제외되면 전체 사용
+            
+            # 골드 상자 레벨에 따른 상위 등급 확률 보정 (레벨당 0.25%)
+            bonus_chance = (box_level - 1) * 0.0025  # Lv1: 0%, Lv2: 0.25%, Lv3: 0.5%, Lv4: 0.75%, Lv5: 1%
+            
             # 확률 기반 등급 선택 (희귀도/드롭확률/최소-최대 스탯 배율 등)
-            total_weight = sum(float(r['drop_weight']) for r in rarities)
+            # 상위 등급(레어 이상)에 보너스 확률 추가
+            adjusted_rarities = []
+            for rarity in filtered_rarities:
+                weight = float(rarity['drop_weight'])
+                # 레어(rare) 이상 등급에 보너스 적용
+                if rarity['rarity_key'] in ['rare', 'epic', 'legendary', 'artifact', 'mythic']:
+                    weight += bonus_chance
+                adjusted_rarities.append((rarity, weight))
+            
+            total_weight = sum(w for _, w in adjusted_rarities)
             rand = random.random() * total_weight
             cumulative = 0
             
-            for rarity in rarities:
-                cumulative += float(rarity['drop_weight'])
+            for rarity, weight in adjusted_rarities:
+                cumulative += weight
                 if rand <= cumulative:
                     color = (rarity['color_r'], rarity['color_g'], rarity['color_b'])
                     multiplier = random.uniform(
@@ -3748,7 +4405,7 @@ class GameScreen:
                     return rarity['rarity_key'], color, multiplier
             
             # 기본값
-            first = rarities[0]
+            first = filtered_rarities[0]
             return first['rarity_key'], (first['color_r'], first['color_g'], first['color_b']), float(first['min_stat_multiplier'])
             
         except Exception as e:
@@ -3801,7 +4458,7 @@ class GameScreen:
         stats['thievery'] = random.randint(*thievery_range)
         stats['experience'] = random.randint(*experience_range)
         
-        # �߰� �ɷ�ġ Ǯ
+        # 추가 스탯 선택
         additional_stats = [
             ('regeneration', lambda: random.randint(1, int(5 * multiplier))),
             ('luck', lambda: round(random.uniform(0.05 * multiplier, 1.0 * multiplier), 2)),  # 추가 스탯
@@ -3832,7 +4489,7 @@ class GameScreen:
         """유물 상자 열기"""
         # 이미 열기 대기 중인 장비나 유물이 있는지 확인
         if self.pending_equipment or self.pending_artifact:
-            print("?? 이미 열기 대기 중인 장비나 유물이 있습니다!")
+            print("이미 열기 대기 중인 장비나 유물이 있습니다!")
             return
         
         if self.diamond >= self.next_artifact_box_price:
@@ -3848,14 +4505,14 @@ class GameScreen:
             # 다음 유물 상자 가격 계산
             self.next_artifact_box_price = self.calculate_artifact_box_price(self.artifact_box_open_count)
             
-            # DB에 저장 (유물 상자 개수, 골드, 다이아몬드)
-            self.db.update_artifact_box_count(self.user['id'], self.artifact_box_open_count)
+            # DB에 저장 (골드, 다이아몬드)
+            # artifact_box_open_count는 별도 컬럼이 없으므로 저장하지 않음
             self.db.update_gold(self.user['id'], self.gold, self.diamond)
             
             # UI 업데이트
             self.update_top_info()
             
-            print(f"? {artifact['name']} 획득! ({artifact['duration']}초 동안 지속)")
+            print(f"{artifact['name']} 획득! ({artifact['duration']}초 동안 지속)")
         else:
             # 다이아몬드 부족 메시지 출력
             print(f"다이아몬드가 부족합니다! (현재: {int(self.diamond)}, 필요: {self.next_artifact_box_price})")
@@ -3967,14 +4624,26 @@ class GameScreen:
             self.gold -= self.next_box_price
             self.current_box_price = self.next_box_price  # 현재 상자 가격 저장
             self.box_open_count += 1
+            
+            # 골드 상자에 사용한 총 골드 누적
+            self.box_total_spent += self.next_box_price
+            
+            # 골드 상자 레벨 업데이트
+            old_level = self.box_level
+            self.box_level = self.calculate_box_level()
+            
+            # 레벨업 알림
+            if self.box_level > old_level:
+                self.add_notification(f"골드 상자 레벨업! Lv.{self.box_level}", 3.0, (255, 215, 0))
+                self.floating_messages.append((f"골드 상자 Lv.{self.box_level}!", self.width // 2 - 100, 250, 2.5, (255, 215, 0)))
         else:
             # 골드 부족 메시지 출력
             print(f"골드가 부족합니다! (현재: {int(self.gold)}, 필요: {self.next_box_price})")
             return
         
-        # 장비 획득 확률 (0.001% 확인)
-        if random.random() < 0.00001:
-            # DB에서 유물 아이템 랜덤으로 선택
+        # 세트 장비 획득 확률 (미스틱과 동일: 약 0.00829%)
+        if random.random() < 0.0000829:
+            # DB에서 세트 아이템 랜덤으로 선택
             cursor = self.db.connection.cursor(dictionary=True)
             cursor.execute("SELECT * FROM equipment_set_items ORDER BY RAND() LIMIT 1")
             set_item = cursor.fetchone()
@@ -4054,8 +4723,8 @@ class GameScreen:
         slot_key = random.choice(list(self.equipment_slots.keys()))
         slot_name = self.equipment_slots[slot_key]
         
-        # 장비 희귀도 생성
-        rarity_id, rarity_color, multiplier = self.generate_equipment_rarity()
+        # 장비 희귀도 생성 (골드 상자 레벨 적용)
+        rarity_id, rarity_color, multiplier = self.generate_equipment_rarity(box_level=self.box_level)
         
         # 무작위 스탯 생성
         stats = self.generate_random_stats(multiplier)
@@ -4087,19 +4756,52 @@ class GameScreen:
         if not self.pending_equipment:
             return
         
-        # 기존 장비가 있다면 삭제
+        # 기존 장비가 있다면 처리
         slot_key = self.pending_equipment['slot_key']
         if slot_key in self.equipped_items:
-            old_item_id = self.equipped_items[slot_key]['id']
-            self.db.delete_equipment(old_item_id)
+            old_item = self.equipped_items[slot_key]
+            old_item_id = old_item['id']
+            
+            # 미스틱 등급 장비는 인벤토리에 보관
+            if old_item.get('rarity_name') == 'mythic':
+                # 미스틱 장비 아이템 ID 생성 (equipment_mythic_<id>)
+                mythic_item_id = f"equipment_mythic_{old_item_id}"
+                
+                # 이미 인벤토리에 있는지 확인
+                if mythic_item_id in self.inventory:
+                    # 이미 있으면 개수 증가
+                    self.inventory[mythic_item_id]['count'] += 1
+                else:
+                    # 새로 추가
+                    self.inventory[mythic_item_id] = {
+                        'name': old_item['item_name'],
+                        'count': 1,
+                        'auto_use': False,
+                        'threshold': 0,
+                        'heal_hp': 0,
+                        'heal_mp': 0,
+                        'type': 'equipment',
+                        'equipment_data': old_item  # 장비 정보 저장
+                    }
+                
+                self.add_notification(f"미스틱 장비 [{old_item['item_name']}]이(가) 인벤토리에 보관되었습니다.", 3.0, (186, 85, 211))
+                self.save_inventory()
+            else:
+                # 미스틱이 아니면 기존대로 삭제
+                self.db.delete_equipment(old_item_id)
         
         #  새 장비 DB에 추가
         stats = {k: v for k, v in self.pending_equipment.items() 
                 if k in ['strength', 'thievery', 'experience', 'regeneration', 'luck', 'credit', 'critical', 'greed',
                         'rarity_name', 'rarity_color', 'set_key']}
         
+        # 캐릭터 ID와 사용자 ID 결정
+        character_id = self.character['id'] if self.character else self.user['id']
+        user_id = self.user['id']
+        
         equipment_id = self.db.add_equipment(
-            self.user['id'],
+            character_id,
+            user_id,
             self.pending_equipment['slot_key'],
             self.pending_equipment['item_name'],
             **stats
@@ -4107,7 +4809,7 @@ class GameScreen:
         
         # 장비 착용 처리
         if equipment_id:
-            self.db.equip_item(self.user['id'], equipment_id, self.pending_equipment['slot_key'])
+            self.db.equip_item(character_id, equipment_id, self.pending_equipment['slot_key'], use_character_id=True)
             
             # 변경된 장비 정보 저장 (장비 슬롯 기준)
             self.equipped_items[slot_key] = {
@@ -4127,6 +4829,25 @@ class GameScreen:
         
         self.pending_equipment = None
     
+    def swap_inventory_items(self, index1, index2):
+        """인벤토리 아이템 위치 교환"""
+        if index1 == index2:
+            return
+        
+        # 인벤토리를 리스트로 변환
+        items = list(self.inventory.items())
+        
+        if index1 >= len(items) or index2 >= len(items):
+            return
+        
+        # 위치 교환
+        items[index1], items[index2] = items[index2], items[index1]
+        
+        # 다시 딕셔너리로 변환
+        self.inventory = dict(items)
+        
+        print(f"인벤토리 아이템 위치 교환: {index1} <-> {index2}")
+    
     def discard_pending_item(self):
         """장비 버리기 처리"""
         if self.pending_equipment:
@@ -4137,6 +4858,10 @@ class GameScreen:
             greed_bonus = 1.0
             if self.character_job in ['재주', '매력', '지혜', '명중', '기교', '정치']:
                 greed_bonus = 1.1
+            
+            # [권력가] 폐기 골드 10% 추가
+            if self.character_job == '권력가':
+                greed_bonus += 0.1
             
             if total_greed > 0 and hasattr(self, 'current_box_price'):
                 # 인색 보너스 계산 및 적용
@@ -4194,10 +4919,10 @@ class GameScreen:
             elif goal_type == 'total_skills':
                 current_value = len([skill for skill in self.skill_slots if skill])
             
-            # ���൵ ������Ʈ
+            # 업적 진행 상황 업데이트
             self.achievement_progress[achievement_id] = current_value
             
-            # ��ǥ �޼� üũ
+            # 업적 완료 확인
             if current_value >= goal:
                 self.complete_achievement(achievement)
     
@@ -4207,7 +4932,9 @@ class GameScreen:
         self.completed_achievements.append(achievement_id)
         
         # DB에 저장
-        self.db.save_achievement(self.user['id'], achievement_id, achievement['goal'], True)
+        save_id = self.character['id'] if self.character else self.user['id']
+        use_character_id = self.character is not None
+        self.db.save_achievement(save_id, achievement_id, achievement['goal'], True, use_character_id=use_character_id)
         
         # 유물 상태
         reward = achievement['reward']
@@ -4234,38 +4961,110 @@ class GameScreen:
         self.notifications.append((f"업적 완료: {achievement['name']}", 3.0, (255, 215, 0)))
         print(f"업적 완료: {achievement['name']}")
     
+    def calculate_box_level(self):
+        """골드 상자 레벨 계산 (클릭 횟수 기반)"""
+        # Lv1: 0 ~ 99 클릭
+        # Lv2: 100 ~ 399 클릭
+        # Lv3: 400 ~ 699 클릭
+        # Lv4: 700 ~ 999 클릭
+        # Lv5: 1000+ 클릭
+        
+        if self.box_open_count < 100:
+            return 1
+        elif self.box_open_count < 400:
+            return 2
+        elif self.box_open_count < 700:
+            return 3
+        elif self.box_open_count < 1000:
+            return 4
+        else:
+            return 5  # 최대 레벨
+    
+    def get_box_level_progress(self):
+        """골드 상자 레벨 진행도 (0.0 ~ 1.0)"""
+        level_thresholds = [0, 100, 400, 700, 1000]
+        
+        if self.box_level >= 5:
+            return 1.0  # 최대 레벨
+        
+        current_threshold = level_thresholds[self.box_level - 1]
+        next_threshold = level_thresholds[self.box_level]
+        
+        progress = (self.box_open_count - current_threshold) / (next_threshold - current_threshold)
+        return max(0.0, min(1.0, progress))
+    
+    def update_gold_db(self, gold=None, diamond=None):
+        """골드/다이아 업데이트 헬퍼 함수 - 캐릭터별 골드, 계정별 다이아"""
+        if gold is None:
+            gold = self.gold
+        if diamond is None:
+            diamond = self.diamond
+        
+        # 골드는 캐릭터별, 다이아는 계정별
+        if self.character:
+            # 골드만 캐릭터별로 업데이트
+            self.db.update_gold(self.character['id'], gold, diamond=None, use_character_id=True)
+            # 다이아는 계정별로 업데이트
+            if diamond is not None:
+                self.db.update_gold(self.user['id'], gold=None, diamond=diamond, use_character_id=False)
+        else:
+            # 기존 호환성: 캐릭터 없으면 user_id로 모두 저장
+            self.db.update_gold(self.user['id'], gold, diamond)
+    
     def save_all_data(self):
         """모든 데이터 저장"""
-        self.db.update_gold(self.user['id'], self.gold, self.diamond)
-        self.db.update_clicks(self.user['id'], self.total_clicks)
-        self.db.update_box_price(self.user['id'], self.box_open_count, self.next_box_price)
-        self.db.update_scarecrow(self.user['id'], self.scarecrow_level, self.scarecrow_hp,
+        # character_id가 있으면 사용, 없으면 user_id 사용 (기존 호환성)
+        save_id = self.character['id'] if self.character else self.user['id']
+        use_character_id = self.character is not None
+        
+        self.update_gold_db()
+        self.db.update_clicks(save_id, self.total_clicks, use_character_id=use_character_id)
+        self.db.update_box_price(save_id, self.box_open_count, self.next_box_price, use_character_id=use_character_id)
+        self.db.update_scarecrow(save_id, self.scarecrow_level, self.scarecrow_hp,
                                   self.scarecrow_max_hp, self.scarecrows_defeated,
                                   self.is_special_scarecrow, self.scarecrow_prefix,
-                                  self.special_ability or '', self.special_value)
+                                  self.special_ability or '', self.special_value,
+                                  self.scarecrow_sp, self.scarecrow_max_sp, self.scarecrow_attack,
+                                  self.scarecrow_critical, self.scarecrow_evasion, self.scarecrow_hit_counter, 
+                                  use_character_id=use_character_id)
         # 플레이어 원래 능력치 저장 (죽었을 때만 저장)
         original_hp = getattr(self, 'original_max_hp', None) if self.is_dead else None
         original_mp = getattr(self, 'original_max_mp', None) if self.is_dead else None
         original_atk = getattr(self, 'original_attack', None) if self.is_dead else None
         
-        self.db.update_player_stats(self.user['id'], self.player_hp, self.player_max_hp,
+        self.db.update_player_stats(save_id, self.player_hp, self.player_max_hp,
                                       self.player_mp, self.player_max_mp, self.player_attack,
-                                      self.is_dead, self.revive_cost,
+                                      int(self.is_dead), self.revive_cost,
                                       self.conqueror_hp, self.conqueror_mp, 
                                       self.conqueror_strength, self.conqueror_thievery, self.conqueror_experience,
                                       self.conqueror_regeneration, self.conqueror_luck, self.conqueror_credit,
                                       self.conqueror_critical, self.conqueror_greed, self.conqueror_penetration,
-                                      self.conqueror_resistance,
+                                      self.conqueror_resistance, self.conqueror_defense, self.conqueror_evasion,
                                       self.available_conqueror_points, self.total_conqueror_points_earned,
-                                      original_hp, original_mp, original_atk)
+                                      original_max_hp=original_hp, original_max_mp=original_mp, 
+                                      original_attack=original_atk, use_character_id=use_character_id)
         # 스킬, 인벤토리, 용병 저장
         self.save_skills()
         self.save_inventory()
         self.save_mercenaries()
+        
+        # 직업별 숙련도 저장
+        self.save_job_proficiency()
     
     def toggle_auto_hunt(self):
-        """자동 사냥 토글 (비활성화 -> 항상 ON) + 숨겨진 건물 해제"""
-        # 자동 사냥이 항상 ON 상태가 아니면, 버튼 클릭 횟수 증가
+        """자동 사냥 토글 (ON/OFF) + 숨겨진 건물 해제"""
+        # 레벨 1000 이하는 자동사냥 강제 ON (토글 불가)
+        if self.player_level < 1000:
+            self.floating_messages.append(('자동 사냥은 레벨 1000 이상부터 설정 가능', self.width // 2 - 200, 300, 2.0, (255, 100, 100)))
+            self.auto_hunt_enabled = True
+            return
+        
+        # 자동 사냥 ON/OFF 토글
+        self.auto_hunt_enabled = not self.auto_hunt_enabled
+        status = "ON" if self.auto_hunt_enabled else "OFF"
+        self.floating_messages.append((f'자동 사냥 {status}', self.width // 2 - 80, 300, 2.0, (100, 255, 100)))
+        
+        # 숨겨진 빌드 해제 (100번 클릭)
         if not self.hidden_build_unlocked:
             self.auto_hunt_button_clicks += 1
             
@@ -4282,8 +5081,6 @@ class GameScreen:
                         unlock_sound.play()
                     except:
                         pass
-        
-        return
     
     def unlock_hidden_build(self):
         """숨겨진 빌드 "정치" 해제"""
@@ -4309,18 +5106,25 @@ class GameScreen:
                 # locked_jobs 에서 제거
                 self.locked_jobs = [job for job in self.locked_jobs if job.get('build_key') != 'politics']
                 
-                print(f"? 숨겨진 빌드 '정치' 해제!")
+                print(f"숨겨진 빌드 '정치' 해제!")
             else:
-                print(f"?? DB에서 정치 빌드 정보를 불러오지 못했습니다.")
+                print(f"DB에서 정치 빌드 정보를 불러오지 못했습니다.")
             
             cursor.close()
             
         except Exception as e:
-            print(f"?? 숨겨진 빌드 해제 오류: {e}")
+            print(f"숨겨진 빌드 해제 오류: {e}")
     
     def update(self, time_delta):
         """업데이트"""
-        self.manager.update(time_delta)
+        if self.manager:
+            self.manager.update(time_delta)
+        
+        # 강제 로그아웃 체크 (5초마다)
+        current_time = time.time()
+        if current_time - self.last_force_logout_check >= self.force_logout_check_interval:
+            self.last_force_logout_check = current_time
+            self.check_force_logout()
         
         # 포션 구매 버튼 누름 (버튼을 누르고 있는 동안 자동 구매)
         if self.potion_button_pressed is not None:
@@ -4352,10 +5156,6 @@ class GameScreen:
         if self.screen_shake_intensity > 0:
             self.screen_shake_intensity = max(0, self.screen_shake_intensity - time_delta * 30)
         
-        # 히트 플래시 타이머 업데이트
-        # if self.hit_flash_timer > 0:
-        #     self.hit_flash_timer = max(0, self.hit_flash_timer - time_delta)
-        
         # 히트 애니메이션 업데이트
         updated_animations = []
         for anim in self.active_hit_animations:
@@ -4373,8 +5173,8 @@ class GameScreen:
                 updated_animations.append(anim)
         self.active_hit_animations = updated_animations
         
-        # 크리티컬 효과 업데이트 (시간 경과)
-        self.critical_effects = [[e[0], e[1], e[2] - time_delta, e[3]] for e in self.critical_effects if e[2] - time_delta > 0]
+        # 크리티컬 효과 업데이트 (시간 경과 + 최대 개수 제한)
+        self.critical_effects = [[e[0], e[1], e[2] - time_delta, e[3]] for e in self.critical_effects if e[2] - time_delta > 0][-50:]
         
         # 캐릭터 사망 플래시 타이머 업데이트
         if self.is_dead:
@@ -4389,14 +5189,14 @@ class GameScreen:
                     updated.append((msg[0], msg[1], msg[2], new_timer, msg[4]))
             self.floating_messages = updated[-self.max_floating_messages:] if len(updated) > self.max_floating_messages else updated
         
-        # 알림 메시지 업데이트 (시간 경과)
+        # 알림 메시지 업데이트 (시간 경과 + 최대 개수 제한)
         if len(self.notifications) > 0:
             updated_notif = []
             for notif in self.notifications:
                 new_timer = notif[1] - time_delta
                 if new_timer > 0:
                     updated_notif.append((notif[0], new_timer, notif[2]))
-            self.notifications = updated_notif
+            self.notifications = updated_notif[-10:]  # 최대 10개만 유지
         
         # 자동 클릭 차단 해제 여부
         if self.auto_click_blocked:
@@ -4444,6 +5244,38 @@ class GameScreen:
             self.last_update_check_time = current_time
             self.check_for_updates()
         
+        # 스킬 엔진 업데이트 (자동 발동 및 버프 관리)
+        if hasattr(self, 'skill_engine'):
+            self.skill_engine.update(time_delta)
+        
+        # 스킬 애니메이션 업데이트
+        updated_animations = []
+        for anim in self.skill_animations:
+            anim['elapsed'] += time_delta
+            # 페이드 아웃
+            progress = anim['elapsed'] / anim['duration']
+            anim['alpha'] = int(255 * (1 - progress))
+            
+            if anim['elapsed'] < anim['duration']:
+                updated_animations.append(anim)
+        self.skill_animations = updated_animations
+        
+        # 투사체 업데이트
+        import math
+        updated_projectiles = []
+        for proj in self.projectiles:
+            proj['x'] += proj['vx'] * time_delta
+            proj['y'] += proj['vy'] * time_delta
+            
+            # 목표 지점 도달 체크
+            dx = proj['target_x'] - proj['x']
+            dy = proj['target_y'] - proj['y']
+            distance = math.sqrt(dx**2 + dy**2)
+            
+            if distance > 10:  # 아직 도달 안함
+                updated_projectiles.append(proj)
+        self.projectiles = updated_projectiles
+        
         # 버프 제거 (만료된 버프 제거)
         self.remove_expired_buffs()
         
@@ -4476,15 +5308,15 @@ class GameScreen:
                     steal_amount = self.player_debuffs['thief']
                     if self.gold >= steal_amount:
                         self.gold -= steal_amount
-                        self.add_notification(f"?? 도둑이 {steal_amount} 골드를 훔쳐갔습니다!", 3.0, (255, 50, 50))
+                        self.add_notification(f"도둑이 {steal_amount} 골드를 훔쳐갔습니다!", 3.0, (255, 50, 50))
                         self.update_top_info()
                     self.thief_steal_timer = 0
             
             # 디버프 타이머 만료 처리
             if self.debuff_timer <= 0:
                 self.player_debuffs['damage_over_time'] = 0
-                self.add_notification("? 디버프가 제거되었습니다.", 2.0, (100, 255, 100))
-                print("? 디버프가 제거되었습니다!")
+                self.add_notification("디버프가 제거되었습니다.", 2.0, (100, 255, 100))
+                print("디버프가 제거되었습니다!")
         
         # 영구 디버프 업데이트 (시간 제한이 있는 디버프 처리)
         if self.permanent_debuffs:
@@ -4495,7 +5327,7 @@ class GameScreen:
                     if debuff_data['timer'] <= 0:
                         expired_debuffs.append(debuff_type)
                         self.player_debuffs[debuff_type] = 0
-                        self.add_notification(f"? {debuff_type} 디버프가 제거되었습니다.", 2.0, (100, 255, 100))
+                        self.add_notification(f"{debuff_type} 디버프가 제거되었습니다.", 2.0, (100, 255, 100))
             
             for debuff_type in expired_debuffs:
                 del self.permanent_debuffs[debuff_type]
@@ -4517,14 +5349,14 @@ class GameScreen:
                     self.player_hp = min(self.player_max_hp, self.player_hp + total_regeneration)
                     healed = self.player_hp - old_hp
                     if healed > 0:
-                        self.add_notification(f'?? 회복: +{healed} HP', 2.0, (255, 100, 100))
+                        self.add_notification(f'회복: +{healed} HP', 2.0, (255, 100, 100))
                         self.update_top_info()
         
         # 시스템 로그 매니저 업데이트
         if hasattr(self, 'system_log_manager'):
             self.system_log_manager.update(time_delta)
         
-        # 자동 사냥 업데이트 (중독/빙결 상태에 영향)
+        # 자동 사냥 업데이트 (레벨 1부터 작동, 중독/빙결 상태에 영향)
         if self.auto_hunt_enabled and not self.is_dead:
             self.auto_hunt_timer += time_delta
             # 기본 1.1초 + slow/freeze 디버프 영향
@@ -4563,7 +5395,7 @@ class GameScreen:
         
         # 용병 공격 애니메이션 업데이트
         
-        # 데미지 텍스트 업데이트
+        # 데미지 텍스트 업데이트 (메모리 누수 방지)
         for damage_text in self.damage_texts[:]:
             damage_text[3] -= 1  # 투명도 감소
             damage_text[2] -= 1  # Y 위치 이동 (위로 이동 효과)
@@ -4572,6 +5404,10 @@ class GameScreen:
             # 투명도 0이 되면 is_critical=False 추가
             if len(damage_text) == 4:
                 damage_text.append(False)
+        
+        # 데미지 텍스트 최대 개수 제한 (100개)
+        if len(self.damage_texts) > 100:
+            self.damage_texts = self.damage_texts[-100:]
         
         # 활동 시간 업데이트 (30초마다)
         if not hasattr(self, 'activity_update_timer'):
@@ -4598,6 +5434,26 @@ class GameScreen:
         if self.auto_save_timer <= 0:
             self.save_all_data()
             self.auto_save_timer = 60.0  # 1분 간격
+        
+        # 메모리 정리 타이머 (10분마다)
+        if not hasattr(self, 'memory_cleanup_timer'):
+            self.memory_cleanup_timer = 600.0  # 10분
+        self.memory_cleanup_timer -= time_delta
+        if self.memory_cleanup_timer <= 0:
+            # 리스트 크기만 제한 (완전 초기화는 하지 않음)
+            if len(self.floating_messages) > 30:
+                self.floating_messages = self.floating_messages[-30:]
+            if len(self.damage_texts) > 50:
+                self.damage_texts = self.damage_texts[-50:]
+            if len(self.notifications) > 10:
+                self.notifications = self.notifications[-10:]
+            if len(self.critical_effects) > 30:
+                self.critical_effects = self.critical_effects[-30:]
+            if len(self.click_timestamps) > 30:
+                self.click_timestamps = self.click_timestamps[-30:]
+            
+            self.memory_cleanup_timer = 600.0  # 10분마다
+            print("메모리 정리 완료 (자동)")
             # 저장 메시지 추가
             self.floating_messages.append(('저장 완료!', self.width // 2 - 50, 115, 3.0, (100, 255, 100)))
             print("저장 완료되었습니다.")
@@ -4759,8 +5615,15 @@ class GameScreen:
                     frames = anim[4]  # 프레임 배열
                     if frame_index < len(frames):
                         frame = frames[frame_index]
-                        frame_rect = frame.get_rect(center=(int(anim[0]), int(anim[1])))
-                        screen.blit(frame, frame_rect)
+                        # 좌표 타입에 따라 렌더링 방식 선택
+                        coord_type = anim[6] if len(anim) > 6 else 'center'  # 기본값은 center (하위 호환성)
+                        if coord_type == 'topleft':
+                            # topleft 좌표 (스킬 이펙트)
+                            screen.blit(frame, (int(anim[0]), int(anim[1])))
+                        else:
+                            # center 좌표 (일반 타격, 용병 스킬)
+                            frame_rect = frame.get_rect(center=(int(anim[0]), int(anim[1])))
+                            screen.blit(frame, frame_rect)
                 
                 # 허수아비 타격 효과 그리기 (DB 기반 타격 효과가 있을 경우)
                 
@@ -4768,93 +5631,6 @@ class GameScreen:
                 
                 # 허수아비 클릭 애니메이션 그리기 (광원 효과)
                 # elif self.click_animation_timer > 0:
-                #     glow_color = (255, 230, 150) if self.is_special_scarecrow else (255, 200, 100)
-                #     alpha = int(255 * (self.click_animation_timer / 0.3))
-                    
-                    # 광원 효과 그리기
-                    # for i in range(3):
-                    #     glow_size = image_rect.width + 20 + (i * 15)
-                    #     glow_surface = pygame.Surface((glow_size, glow_size), pygame.SRCALPHA)
-                    #     layer_alpha = max(0, alpha - (i * 60))
-                    #     glow_surface.set_alpha(layer_alpha)
-                    #     pygame.draw.ellipse(glow_surface, glow_color, glow_surface.get_rect(), 4)
-                    #     glow_rect = glow_surface.get_rect(center=image_rect.center)
-                    #     screen.blit(glow_surface, glow_rect)
-                
-                # 허수아비 타격 플래시 효과
-                # if self.hit_flash_timer > 0:
-                #     flash_alpha = int(150 * (self.hit_flash_timer / 0.1))
-                #     flash_surface = pygame.Surface((image_rect.width, image_rect.height), pygame.SRCALPHA)
-                #     flash_color = (255, 215, 0) if self.hit_flash_timer > 0.15 else (255, 255, 255)
-                #     flash_surface.set_alpha(flash_alpha)
-                #     flash_surface.fill(flash_color)
-                #     screen.blit(flash_surface, image_rect)
-        
-        # 크리티컬 효과 그리기
-        # for effect in self.critical_effects:
-        #     if effect[3] == 'text':
-        #         critical_font = self.korean_font_large
-        #         scale = 1.0 + (0.8 - effect[2]) * 0.5
-        #         alpha = int(255 * (effect[2] / 0.8))
-        #         crit_text = critical_font.render('CRITICAL!', True, (255, 50, 50))
-        #         scaled_width = int(crit_text.get_width() * scale)
-        #         scaled_height = int(crit_text.get_height() * scale)
-        #         scaled_text = pygame.transform.scale(crit_text, (scaled_width, scaled_height))
-        #         scaled_text.set_alpha(alpha)
-        #         text_x = effect[0] - scaled_width // 2
-        #         text_y = effect[1] - 100 - int((0.8 - effect[2]) * 50)
-        #         shadow_text = critical_font.render('CRITICAL!', True, (0, 0, 0))
-        #         shadow_scaled = pygame.transform.scale(shadow_text, (scaled_width, scaled_height))
-        #         shadow_scaled.set_alpha(alpha // 2)
-        #         screen.blit(shadow_scaled, (text_x + 3, text_y + 3))
-        #         screen.blit(scaled_text, (text_x, text_y))
-        #         outline_text = critical_font.render('CRITICAL!', True, (255, 255, 100))
-        #         outline_scaled = pygame.transform.scale(outline_text, (scaled_width + 4, scaled_height + 4))
-        #         outline_scaled.set_alpha(alpha // 3)
-        #         screen.blit(outline_scaled, (text_x - 2, text_y - 2))
-        #     else:
-        #         # 허수아비 크리티컬 효과 그리기
-        #         particle_count = 10
-        #         for i in range(particle_count):
-        #             angle = (i / particle_count) * 360
-        #             distance = 30 + random.randint(0, 40)
-        #             particle_x = self.scarecrow_rect.centerx + int(math.cos(math.radians(angle)) * distance)
-        #             particle_y = self.scarecrow_rect.centery + int(math.sin(math.radians(angle)) * distance)
-        #             colors = [(255, 50, 50), (255, 150, 50), (255, 200, 50)]
-        #             particle_color = random.choice(colors)
-        #             size = random.randint(4, 10)
-        #             pygame.draw.circle(screen, particle_color, (particle_x, particle_y), size)
-        #             inner_color = (255, 255, 200)
-        #             inner_size = max(1, size // 2)
-        #             pygame.draw.circle(screen, inner_color, (particle_x, particle_y), inner_size)
-        #         flash_length = 80
-        #         flash_thickness = 8
-        #         pygame.draw.line(screen, (255, 255, 255), 
-        #                        (self.scarecrow_rect.centerx - flash_length, self.scarecrow_rect.centery),
-        #                        (self.scarecrow_rect.centerx + flash_length, self.scarecrow_rect.centery),
-        #                        flash_thickness)
-        #         pygame.draw.line(screen, (255, 255, 255),
-        #                        (self.scarecrow_rect.centerx, self.scarecrow_rect.centery - flash_length),
-        #                        (self.scarecrow_rect.centerx, self.scarecrow_rect.centery + flash_length),
-        #                        flash_thickness)
-        #         diagonal_length = 60
-        #         pygame.draw.line(screen, (255, 200, 100),
-        #                        (self.scarecrow_rect.centerx - diagonal_length, self.scarecrow_rect.centery - diagonal_length),
-        #                        (self.scarecrow_rect.centerx + diagonal_length, self.scarecrow_rect.centery + diagonal_length),
-        #                        6)
-        #         pygame.draw.line(screen, (255, 200, 100),
-        #                        (self.scarecrow_rect.centerx + diagonal_length, self.scarecrow_rect.centery - diagonal_length),
-        #                        (self.scarecrow_rect.centerx - diagonal_length, self.scarecrow_rect.centery + diagonal_length),
-        #                        6)
-        #         alpha = int(255 * (effect[2] / 0.8))
-        #         ring_radius = int(50 + (0.8 - effect[2]) * 100)
-        #         ring_surface = pygame.Surface((ring_radius * 2 + 20, ring_radius * 2 + 20), pygame.SRCALPHA)
-        #         pygame.draw.circle(ring_surface, (255, 100, 100, alpha // 2), 
-        #                          (ring_radius + 10, ring_radius + 10), ring_radius, 5)
-        #         pygame.draw.circle(ring_surface, (255, 200, 100, alpha // 3), 
-        #                          (ring_radius + 10, ring_radius + 10), ring_radius + 5, 3)
-        #         screen.blit(ring_surface, (self.scarecrow_rect.centerx - ring_radius - 10, 
-        #                                   self.scarecrow_rect.centery - ring_radius - 10))
         
         # 허수아비 조롱 메시지 그리기 (떠다니는 메시지)
         if show_taunt and self.current_taunt:
@@ -4932,8 +5708,18 @@ class GameScreen:
                 'dark': '암흑',
                 'holy': '신성'
             }
+            element_colors = {
+                'fire': (255, 80, 50),      # 빨강/주황
+                'ice': (100, 200, 255),     # 밝은 파랑
+                'nature': (100, 255, 100),  # 초록
+                'lightning': (255, 255, 100), # 노랑
+                'dark': (150, 100, 200),    # 보라
+                'holy': (255, 230, 150)     # 금색
+            }
             element_icon = element_icons.get(self.scarecrow_element, '')
+            element_color = element_colors.get(self.scarecrow_element, (255, 255, 200))
             scarecrow_name = f'{element_icon} {scarecrow_name}'
+            name_color = element_color  # 속성 색상으로 변경
         
         level_text = font_large.render(scarecrow_name, True, name_color)
         level_shadow = font_large.render(scarecrow_name, True, (0, 0, 0))
@@ -4945,17 +5731,17 @@ class GameScreen:
         # 2. 
         if self.is_special_scarecrow:
             ability_names = {
-                'evasion': f'황금의 -{self.special_value}',
-                'escape': f'도둑의 {self.special_value}%',
-                'reflect': f'반사의 {self.special_value}%',
-                'fear': f'공포의 {self.special_value}%',
-                'blind': f'빛의 {self.special_value}%',
-                'curse': f'저주의 -{self.special_value}% HP',
-                'freeze': f'빙결 -{self.special_value}%',
-                'poison': f'독의 -{self.special_value}% MP',
-                'darkness': f'암흑의 {self.special_value}%',
-                'chaos': f'혼돈의 ',
-                'blackout': f'암전의'
+                'evasion': f'공격시 도벽 2배만큼 골드획득',
+                'escape': f'도둑 {self.special_value}%',
+                'reflect': f'반사 {self.special_value}%',
+                'fear': f'공포 {self.special_value}%',
+                'blind': f'빛 {self.special_value}%',
+                'curse': f'처치시 -{self.special_value}% HP',
+                'freeze': f'자동 사냥 쿨타임 +{self.special_value}% 증가',
+                'poison': f'중독 -{self.special_value}% MP',
+                'darkness': f'암흑 {self.special_value}%',
+                'chaos': f'혼돈',
+                'blackout': f'허수아비 체력바를 숨김'
             }
             ability_text = font_small.render(ability_names.get(self.special_ability, ''), True, (255, 215, 0))
             ability_shadow = font_small.render(ability_names.get(self.special_ability, ''), True, (0, 0, 0))
@@ -4981,7 +5767,7 @@ class GameScreen:
             pygame.draw.rect(screen, (150, 50, 50), blackout_rect, 2, border_radius=5)
             
             # 암전 경고 텍스트
-            warning_text = font_small.render('암전 경고', True, (255, 100, 100))
+            warning_text = font_small.render('체력 숨겨짐', True, (255, 100, 100))
             warning_rect = warning_text.get_rect(center=(info_x, hp_bar_y + hp_bar_height // 2))
             screen.blit(warning_text, warning_rect)
         else:
@@ -5016,14 +5802,106 @@ class GameScreen:
         # HP 바 아래 위치 조정 (위치 조정 필요)
         info_y += hp_bar_height + 10
         
-        # 4. 방어력 표시 (기본 100 이상)
+        # 3-1. SP 바 그리기 (레벨 300 이상)
+        if self.scarecrow_level >= 300:
+            sp_bar_width = 200
+            sp_bar_height = 20
+            sp_bar_x = info_x - sp_bar_width // 2
+            sp_bar_y = info_y
+            
+            # SP 바 배경
+            sp_bg_rect = pygame.Rect(sp_bar_x, sp_bar_y, sp_bar_width, sp_bar_height)
+            pygame.draw.rect(screen, (40, 40, 40), sp_bg_rect, border_radius=5)
+            pygame.draw.rect(screen, (100, 100, 100), sp_bg_rect, 2, border_radius=5)
+            
+            # SP 비율
+            sp_ratio = self.scarecrow_sp / self.scarecrow_max_sp if self.scarecrow_max_sp > 0 else 0
+            sp_fill_width = int((sp_bar_width - 4) * sp_ratio)
+            if sp_fill_width > 0:
+                sp_fill_rect = pygame.Rect(sp_bar_x + 2, sp_bar_y + 2, sp_fill_width, sp_bar_height - 4)
+                pygame.draw.rect(screen, (255, 200, 100), sp_fill_rect, border_radius=3)  # 주황색
+            
+            # SP 텍스트
+            sp_text = font_small.render(f'SP: {int(self.scarecrow_sp)}/{int(self.scarecrow_max_sp)}', True, (255, 255, 255))
+            sp_text_rect = sp_text.get_rect(center=(info_x, sp_bar_y + sp_bar_height // 2))
+            sp_shadow = font_small.render(f'SP: {int(self.scarecrow_sp)}/{int(self.scarecrow_max_sp)}', True, (0, 0, 0))
+            screen.blit(sp_shadow, (sp_text_rect.x + 1, sp_text_rect.y + 1))
+            screen.blit(sp_text, sp_text_rect)
+            
+            info_y += sp_bar_height + 10
+        
+        # 4. 허수아비 능력치 표 (레벨 300+ 또는 방어력 있을 때)
+        stats_to_show = []
+        
         if self.scarecrow_defense > 0:
-            defense_text = font_small.render(f'방어력: {self.scarecrow_defense}', True, (150, 200, 255))
-            defense_shadow = font_small.render(f'방어력: {self.scarecrow_defense}', True, (0, 0, 0))
-            defense_rect = defense_text.get_rect(center=(info_x, info_y))
-            screen.blit(defense_shadow, (defense_rect.x + 1, defense_rect.y + 1))
-            screen.blit(defense_text, defense_rect)
-            info_y += 25
+            stats_to_show.append(('방어력', self.scarecrow_defense, (150, 200, 255)))
+        
+        if self.scarecrow_level >= 300:
+            if self.scarecrow_attack > 0:
+                stats_to_show.append(('공격력', self.scarecrow_attack, (255, 150, 150)))
+            if self.scarecrow_critical > 0:
+                stats_to_show.append(('치명타', f'{self.scarecrow_critical:.1f}%', (255, 200, 100)))
+            if self.scarecrow_evasion > 0:
+                stats_to_show.append(('회피', f'{self.scarecrow_evasion:.1f}%', (150, 255, 150)))
+        
+        # 속성 저항 추가 (레벨 200 이상)
+        if self.scarecrow_level >= 200 and self.scarecrow_element and self.scarecrow_element in self.scarecrow_resistances:
+            resistance_value = self.scarecrow_resistances[self.scarecrow_element]
+            if resistance_value > 0:
+                element_colors = {
+                    'fire': (255, 80, 50),
+                    'ice': (100, 200, 255),
+                    'nature': (100, 255, 100),
+                    'lightning': (255, 255, 100),
+                    'dark': (150, 100, 200),
+                    'holy': (255, 230, 150)
+                }
+                element_icons = {
+                    'fire': '화염',
+                    'ice': '냉기',
+                    'nature': '자연',
+                    'lightning': '번개',
+                    'dark': '암흑',
+                    'holy': '신성'
+                }
+                resist_color = element_colors.get(self.scarecrow_element, (200, 200, 200))
+                element_name = element_icons.get(self.scarecrow_element, '')
+                stats_to_show.append((f'{element_name} 저항', f'{resistance_value}%', resist_color))
+        
+        if stats_to_show:
+            # 표 배경
+            table_width = 220
+            row_height = 22
+            table_height = len(stats_to_show) * row_height + 10
+            table_x = info_x - table_width // 2
+            table_y = info_y
+            
+            # 반투명 배경
+            table_bg = pygame.Surface((table_width, table_height), pygame.SRCALPHA)
+            table_bg.fill((30, 35, 45, 200))
+            screen.blit(table_bg, (table_x, table_y))
+            
+            # 테두리
+            pygame.draw.rect(screen, (80, 90, 110), pygame.Rect(table_x, table_y, table_width, table_height), 2, border_radius=5)
+            
+            # 각 능력치 행 그리기
+            for idx, (stat_name, stat_value, stat_color) in enumerate(stats_to_show):
+                row_y = table_y + 5 + (idx * row_height)
+                
+                # 이름 (왼쪽 정렬)
+                name_text = font_small.render(stat_name, True, (200, 200, 200))
+                name_shadow = font_small.render(stat_name, True, (0, 0, 0))
+                screen.blit(name_shadow, (table_x + 11, row_y + 1))
+                screen.blit(name_text, (table_x + 10, row_y))
+                
+                # 값 (오른쪽 정렬)
+                value_text = font_small.render(str(stat_value), True, stat_color)
+                value_shadow = font_small.render(str(stat_value), True, (0, 0, 0))
+                value_x = table_x + table_width - value_text.get_width() - 10
+                screen.blit(value_shadow, (value_x + 1, row_y + 1))
+                screen.blit(value_text, (value_x, row_y))
+            
+            info_y += table_height + 10
         
         # 피해 텍스트 표시 - 데미지 효과
         damage_font = self.korean_font_large
@@ -5061,7 +5939,8 @@ class GameScreen:
             screen.blit(text_surf, (x, y))
         
         # UI 표시
-        self.manager.draw_ui(screen)
+        if self.manager:
+            self.manager.draw_ui(screen)
         
         # 스킬 버프 패널 표시 (버프 아이콘 표시)
         self.draw_skill_buff_panel(screen)
@@ -5211,7 +6090,10 @@ class GameScreen:
                     rarity_color = self.equipped_items[slot_key].get('rarity_color', (255, 255, 255))
                     
                     # item_name과 강화 레벨을 결합하여 표시할 이름 생성
-                    display_name = item_name
+                    if enhancement_level > 0:
+                        display_name = f"{item_name} (+{enhancement_level})"
+                    else:
+                        display_name = item_name
                     
                     # 그림자 텍스트
                     shadow_text = self.korean_font_small.render(display_name, True, (0, 0, 0))
@@ -5248,7 +6130,7 @@ class GameScreen:
         
         # 능력치 창 표시 위치
         stats_box_y = equipment_y + equipment_height + 10
-        stats_box_height = 200  # 4줄 정도 표시 가능
+        stats_box_height = 250  # 5줄 정도 표시 가능
         stats_box_rect = pygame.Rect(equipment_x, stats_box_y, equipment_width, stats_box_height)
         
         # 그림자
@@ -5281,8 +6163,8 @@ class GameScreen:
         total_greed = int(self.total_greed)
         total_penetration = float(self.total_penetration)
         
-        # 저항력 합계는 현재 0으로 설정
-        total_resistance = 0
+        # 저항력 합계 (정복자 포인트 반영)
+        total_resistance = float(getattr(self, 'resistance', 0))
         
         # 능력치 표시
         # 2열로 나누어 표시하기 위해 위치 계산
@@ -5292,6 +6174,10 @@ class GameScreen:
         right_x = equipment_x + 18 + col_width
         row_height = 24
         cell_padding = 8
+        
+        # 정복자 방어/회피
+        total_defense = int(self.conqueror_defense)
+        total_evasion = int(self.conqueror_evasion)
         
         # 능력치 설명 텍스트
         stat_descriptions = {
@@ -5304,7 +6190,9 @@ class GameScreen:
             'critical': '치명타 및 극대화',
             'greed': '폐기시 골드 환불량',
             'penetration': '방어력 관통',
-            'resistance': '반사/속성 데미지 저항'
+            'resistance': '반사/속성 데미지 저항',
+            'defense': '방어력',
+            'evasion': '회피'
         }
         
         # 스탯 설명
@@ -5318,7 +6206,9 @@ class GameScreen:
             (('C', f'치명: {total_critical}%', (255, 150, 150), total_critical, 'critical'),
              ('G', f'인색: {total_greed}%', (255, 215, 100), total_greed, 'greed')),
             (('P', f'불굴: {total_penetration:.2f}%', (180, 180, 255), total_penetration, 'penetration'),
-             ('R', f'저항: {total_resistance:.2f}%', (200, 150, 255), total_resistance, 'resistance'))
+             ('R', f'저항: {total_resistance:.2f}%', (200, 150, 255), total_resistance, 'resistance')),
+            (('D', f'방어: {self.format_number(total_defense)}', (220, 220, 150), total_defense, 'defense'),
+             ('E', f'회피: {self.format_number(total_evasion)}', (150, 220, 220), total_evasion, 'evasion'))
         ]
         
         # 스탯 표시
@@ -5357,49 +6247,8 @@ class GameScreen:
         
             stat_y += row_height + 4
         
-        # 세트 보너스 박스 (스탯 박스 아래 위치)
-        set_box_y = stats_box_y + stats_box_height + 10
-        set_box_height = 0
-        
-        if self.set_bonuses:
-            set_box_height = 30 + len(self.set_bonuses) * 20
-            set_box_rect = pygame.Rect(equipment_x, set_box_y, equipment_width, set_box_height)
-            
-            # 그림자
-            shadow_set = set_box_rect.copy()
-            shadow_set.x += 3
-            shadow_set.y += 3
-            pygame.draw.rect(screen, (20, 20, 30), shadow_set, border_radius=8)
-            
-            # 박스 전체 (그라데이션 배열)
-            self.draw_gradient_rect(screen, set_box_rect, (40, 60, 80), (30, 45, 65), border_radius=8)
-            pygame.draw.rect(screen, (100, 180, 220), set_box_rect, 2, border_radius=8)
-            
-            # 제목
-            set_title_text = self.korean_font_small.render('세트 보너스', True, (150, 220, 255))
-            screen.blit(set_title_text, (equipment_x + 10, set_box_y + 8))
-            
-            # 세트 목록
-            set_y = set_box_y + 30
-            if not hasattr(self, 'set_bonus_rects'):
-                self.set_bonus_rects = {}
-            self.set_bonus_rects.clear()
-            
-            for set_name, set_data in self.set_bonuses.items():
-                pieces = set_data['pieces']
-                set_rect = pygame.Rect(equipment_x + 10, set_y - 2, equipment_width - 20, 18)
-                
-                # 세트 이름 표시
-                set_line = self.korean_font_small.render(f'  ? {set_name} ({pieces}개)', True, (180, 230, 255))
-                screen.blit(set_line, (equipment_x + 15, set_y))
-                
-                # 세트 보너스 영역 저장
-                self.set_bonus_rects[set_name] = set_rect
-                
-                set_y += 20
-        
-        # 자동 사냥 버튼 (세트 보너스 박스 아래 위치)
-        auto_hunt_y = set_box_y + set_box_height + 10 if self.set_bonuses else stats_box_y + stats_box_height + 10
+        # 자동 사냥 버튼 (능력치 박스 바로 아래 위치)
+        auto_hunt_y = stats_box_y + stats_box_height + 10
         auto_hunt_rect = pygame.Rect(equipment_x, auto_hunt_y, equipment_width, 50)
         self.auto_hunt_button_rect = auto_hunt_rect
         
@@ -5409,29 +6258,38 @@ class GameScreen:
         shadow_auto.y += 3
         pygame.draw.rect(screen, (20, 20, 30), shadow_auto, border_radius=8)
         
-        # 버튼 색상 (자동 활성화 상태)
-        button_color = (100, 200, 100)
-        border_color = (150, 255, 150)
+        # 레벨 1000 초과 체크
+        can_auto_hunt = self.player_level >= 1000
+        
+        # 버튼 색상 (레벨에 따라 활성화/비활성화)
+        if can_auto_hunt:
+            button_color = (100, 200, 100)
+            border_color = (150, 255, 150)
+            status_text = "ON"
+        else:
+            button_color = (80, 80, 80)
+            border_color = (120, 120, 120)
+            status_text = "잠김"
         
         # 버튼 전체
         self.draw_gradient_rect(screen, auto_hunt_rect, button_color, 
                                 (button_color[0] - 20, button_color[1] - 20, button_color[2] - 20), border_radius=8)
         pygame.draw.rect(screen, border_color, auto_hunt_rect, 2, border_radius=8)
         
-        # 버튼 텍스트 (항상 ON)
-        status_text = "ON"
-        
-        # 자동 사냥 간격 표시 (항상 ON)
-        slow_percent = self.player_debuffs.get('slow', 0) + self.player_debuffs.get('freeze', 0)
-        auto_hunt_interval = 1.1 * (1 + slow_percent / 100)
-        time_remaining = max(0, auto_hunt_interval - self.auto_hunt_timer)
-        auto_text = self.korean_font_medium.render(f'자동 사냥 [{status_text}] {time_remaining:.1f}초', True, (255, 255, 255))
+        # 자동 사냥 간격 표시
+        if can_auto_hunt:
+            slow_percent = self.player_debuffs.get('slow', 0) + self.player_debuffs.get('freeze', 0)
+            auto_hunt_interval = 1.1 * (1 + slow_percent / 100)
+            time_remaining = max(0, auto_hunt_interval - self.auto_hunt_timer)
+            auto_text = self.korean_font_medium.render(f'자동 사냥 [{status_text}] {time_remaining:.1f}초', True, (255, 255, 255))
+            shadow_text = self.korean_font_medium.render(f'자동 사냥 [{status_text}] {time_remaining:.1f}초', True, (0, 0, 0))
+        else:
+            auto_text = self.korean_font_medium.render(f'자동 사냥 [Lv.1000+]', True, (150, 150, 150))
+            shadow_text = self.korean_font_medium.render(f'자동 사냥 [Lv.1000+]', True, (0, 0, 0))
         
         auto_rect = auto_text.get_rect(center=(equipment_x + equipment_width // 2, auto_hunt_y + 25))
         
-        # 텍스트 그림자 (항상 ON)
-        shadow_text = self.korean_font_medium.render(f'자동 사냥 [{status_text}] {time_remaining:.1f}초', True, (0, 0, 0))
-        
+        # 텍스트 그림자
         screen.blit(shadow_text, (auto_rect.x + 1, auto_rect.y + 1))
         screen.blit(auto_text, auto_rect)
         
@@ -5658,29 +6516,7 @@ class GameScreen:
         
         # 상자 버튼 (이미지 영역)
         btn_rect = self.box_button_rect
-        
-        # 럭키 가이 이미지 표시 (출석 체크 버튼 위)
-        if self.lucky_guy_active and self.lucky_guy_image:
-            lucky_x = btn_rect.x + (btn_rect.width - 80) // 2
-            lucky_y = btn_rect.y - 100
-            
-            # 펄스 효과 (부드럽게 깜빡임)
-            import math
-            pulse = abs(math.sin(pygame.time.get_ticks() / 300)) * 20 + 10
-            lucky_bg = pygame.Rect(lucky_x - 5, lucky_y - 5, 90, 90)
-            glow_surface = pygame.Surface((90, 90), pygame.SRCALPHA)
-            pygame.draw.circle(glow_surface, (50, 255, 50, int(pulse)), (45, 45), 45)
-            screen.blit(glow_surface, (lucky_x - 5, lucky_y - 5))
-            
-            # 럭키 가이 이미지
-            screen.blit(self.lucky_guy_image, (lucky_x, lucky_y))
-            
-            # 남은 시간 표시
-            time_left = int(self.lucky_guy_timer)
-            time_text = self.korean_font_small.render(f'{time_left}초', True, (50, 255, 50))
-            time_rect = time_text.get_rect(center=(lucky_x + 40, lucky_y + 90))
-            screen.blit(time_text, time_rect)
-        
+        pygame.draw.rect(screen, (80, 80, 100), btn_rect, border_radius=10)
         # 암상인 이미지 표시 (출석 체크 버튼 옆)
         if self.black_merchant_active and self.black_merchant_image:
             artifact_btn_rect = self.artifact_box_button_rect
@@ -5729,7 +6565,32 @@ class GameScreen:
         
         if self.lucky_guy_active:
             # 가격 표시 (럭키 가이 할인 적용)
-            cost_text = self.korean_font_medium.render(f'{self.next_box_price} 골드', True, (50, 255, 50))
+            cost_text = self.korean_font_medium.render(f'{self.format_number(self.next_box_price)} 골드', True, (50, 255, 50))
+            
+
+        
+        # 럭키 가이 이미지 표시 (최상단에 표시)
+        if self.lucky_guy_active and self.lucky_guy_image:
+            lucky_x = btn_rect.x + (btn_rect.width - 80) // 2
+            lucky_y = btn_rect.y - 100
+            
+            # 펄스 효과 (부드럽게 깜빡임)
+            import math
+            pulse = abs(math.sin(pygame.time.get_ticks() / 300)) * 20 + 10
+            lucky_bg = pygame.Rect(lucky_x - 5, lucky_y - 5, 90, 90)
+            glow_surface = pygame.Surface((90, 90), pygame.SRCALPHA)
+            pygame.draw.circle(glow_surface, (50, 255, 50, int(pulse)), (45, 45), 45)
+            screen.blit(glow_surface, (lucky_x - 5, lucky_y - 5))
+            
+            # 럭키 가이 이미지
+            screen.blit(self.lucky_guy_image, (lucky_x, lucky_y))
+            
+            # 남은 시간 표시
+            time_left = int(self.lucky_guy_timer)
+            time_text = self.korean_font_small.render(f'{time_left}초', True, (50, 255, 50))
+            time_rect = time_text.get_rect(center=(lucky_x + 40, lucky_y + 90))
+            screen.blit(time_text, time_rect)
+        
             discount_text = self.korean_font_small.render(f'할인-{self.lucky_guy_discount}%', True, (50, 255, 50))
             
             # 텍스트 위치
@@ -5737,7 +6598,7 @@ class GameScreen:
             discount_rect = discount_text.get_rect(center=(btn_rect.centerx, cost_y + 22))
             
             # 그림자
-            shadow_cost = self.korean_font_medium.render(f'{self.next_box_price} 골드', True, (0, 0, 0))
+            shadow_cost = self.korean_font_medium.render(f'{self.format_number(self.next_box_price)} 골드', True, (0, 0, 0))
             shadow_discount = self.korean_font_small.render(f'할인-{self.lucky_guy_discount}%', True, (0, 0, 0))
             screen.blit(shadow_cost, (cost_rect.x + 1, cost_rect.y + 1))
             screen.blit(shadow_discount, (discount_rect.x + 1, discount_rect.y + 1))
@@ -5748,11 +6609,11 @@ class GameScreen:
             # 럭키 가이 할인 미적용
             can_afford = self.gold >= self.next_box_price
             color = (255, 255, 150) if can_afford else (150, 150, 150)
-            cost_text = self.korean_font_medium.render(f'{self.next_box_price} 골드', True, color)
+            cost_text = self.korean_font_medium.render(f'{self.format_number(self.next_box_price)} 골드', True, color)
             cost_rect = cost_text.get_rect(center=(btn_rect.centerx, cost_y))
             
             # 그림자
-            shadow_cost = self.korean_font_medium.render(f'{self.next_box_price} 골드', True, (0, 0, 0))
+            shadow_cost = self.korean_font_medium.render(f'{self.format_number(self.next_box_price)} 골드', True, (0, 0, 0))
             screen.blit(shadow_cost, (cost_rect.x + 1, cost_rect.y + 1))
             screen.blit(cost_text, cost_rect)
         
@@ -5764,29 +6625,44 @@ class GameScreen:
             artifact_box_x = artifact_btn_rect.centerx - 60
             artifact_box_y = artifact_btn_rect.y - 10
             
-            # 구매 가능 여부에 따른 이미지 표시
-            can_afford_artifact = self.diamond >= self.next_artifact_box_price
-            if can_afford_artifact:
-                screen.blit(self.artifact_box_image, (artifact_box_x, artifact_box_y))
-            else:
-                # 구매 불가 시 어두운 이미지
+            if self.artifact_box_sale_disabled:
+                # 판매 중단 시 어두운 이미지
                 dark_artifact_box = self.artifact_box_image.copy()
-                dark_artifact_box.fill((100, 100, 100), special_flags=pygame.BLEND_RGB_MULT)
+                dark_artifact_box.fill((80, 80, 80), special_flags=pygame.BLEND_RGB_MULT)
                 screen.blit(dark_artifact_box, (artifact_box_x, artifact_box_y))
+            else:
+                # 구매 가능 여부에 따른 이미지 표시
+                can_afford_artifact = self.diamond >= self.next_artifact_box_price
+                if can_afford_artifact:
+                    screen.blit(self.artifact_box_image, (artifact_box_x, artifact_box_y))
+                else:
+                    # 구매 불가 시 어두운 이미지
+                    dark_artifact_box = self.artifact_box_image.copy()
+                    dark_artifact_box.fill((100, 100, 100), special_flags=pygame.BLEND_RGB_MULT)
+                    screen.blit(dark_artifact_box, (artifact_box_x, artifact_box_y))
         # 상자 가격 표시 (텍스트 표시)
         
         # 가격 텍스트 위치
         artifact_cost_y = artifact_btn_rect.bottom + 5
-        can_afford_artifact = self.diamond >= self.next_artifact_box_price
-        color = (150, 200, 255) if can_afford_artifact else (150, 150, 150)
         
-        artifact_cost_text = self.korean_font_medium.render(f'{self.next_artifact_box_price} 다이아', True, color)
-        artifact_cost_rect = artifact_cost_text.get_rect(center=(artifact_btn_rect.centerx, artifact_cost_y))
-        
-        # 그림자
-        shadow_artifact_cost = self.korean_font_medium.render(f'{self.next_artifact_box_price} 다이아', True, (0, 0, 0))
-        screen.blit(shadow_artifact_cost, (artifact_cost_rect.x + 1, artifact_cost_rect.y + 1))
-        screen.blit(artifact_cost_text, artifact_cost_rect)
+        if self.artifact_box_sale_disabled:
+            # 판매 중단 메시지
+            disabled_text = self.korean_font_medium.render('판매 중단', True, (255, 100, 100))
+            disabled_rect = disabled_text.get_rect(center=(artifact_btn_rect.centerx, artifact_cost_y))
+            shadow_disabled = self.korean_font_medium.render('판매 중단', True, (0, 0, 0))
+            screen.blit(shadow_disabled, (disabled_rect.x + 1, disabled_rect.y + 1))
+            screen.blit(disabled_text, disabled_rect)
+        else:
+            can_afford_artifact = self.diamond >= self.next_artifact_box_price
+            color = (150, 200, 255) if can_afford_artifact else (150, 150, 150)
+            
+            artifact_cost_text = self.korean_font_medium.render(f'{self.format_number(self.next_artifact_box_price)} 다이아', True, color)
+            artifact_cost_rect = artifact_cost_text.get_rect(center=(artifact_btn_rect.centerx, artifact_cost_y))
+            
+            # 그림자
+            shadow_artifact_cost = self.korean_font_medium.render(f'{self.format_number(self.next_artifact_box_price)} 다이아', True, (0, 0, 0))
+            screen.blit(shadow_artifact_cost, (artifact_cost_rect.x + 1, artifact_cost_rect.y + 1))
+            screen.blit(artifact_cost_text, artifact_cost_rect)
         
         # 부활 버튼 표시 (죽었을 때만 표시)
         if self.is_dead:
@@ -5856,6 +6732,10 @@ class GameScreen:
         if self.pending_artifact:
             self.draw_artifact_popup(screen)
         
+        # 인벤토리 아이템 선택 팝업 표시
+        if self.pending_inventory_item:
+            self.draw_inventory_item_popup(screen)
+        
         # 스킬 팝업 표시 (추후에 구현 예정)
         
         # 장비 옵션 팝업 (선택된 장비가 있을 때)
@@ -5898,13 +6778,13 @@ class GameScreen:
             screen.blit(brightness_overlay, (0, 0))
         
         # 버전 상태 표시 (좌측 하단)
-        version_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 12)
+        version_font = self.korean_font_tiny
         version_text = version_font.render(f'v{self.current_version}', True, (150, 150, 150))
         screen.blit(version_text, (10, self.height - 25))
         
         # HP/MP 표시
         if self.force_update_required and self.new_update_detected:
-            countdown_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 48)
+            countdown_font = self.korean_font_xxl
             countdown_text = countdown_font.render(f'업데이트 종료: {int(self.update_countdown)}초', True, (255, 50, 50))
             countdown_rect = countdown_text.get_rect(center=(self.width // 2, self.height // 2 - 100))
             
@@ -5917,7 +6797,7 @@ class GameScreen:
             screen.blit(countdown_text, countdown_rect)
             
             # 정보 텍스트
-            info_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 20)
+            info_font = self.korean_font_medium_20
             info_text = info_font.render('업데이트 중에는 플레이를 자제해주세요', True, (255, 200, 100))
             info_rect = info_text.get_rect(center=(self.width // 2, self.height // 2 - 40))
             screen.blit(info_text, info_rect)
@@ -5945,8 +6825,9 @@ class GameScreen:
         slot_size = 50  # 슬롯 크기
         slot_spacing = 10  # 슬롯 간격
         
-        font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
-        font_tiny = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 12)
+        # 캐시된 폰트 사용 (성능 최적화)
+        font_small = self.korean_font_small
+        font_tiny = self.korean_font_tiny
         
         # 포션 위치 (HP/MP)
         potion_y = panel_y
@@ -5975,9 +6856,9 @@ class GameScreen:
             screen.blit(self.hp_potion_img_cached, (panel_x + 4, potion_y + 4))
         else:
             if hp_count > 0:
-                hp_icon = font_small.render('??', True, (255, 100, 100) if hp_auto else (180, 80, 80))
+                hp_icon = font_small.render('HP', True, (255, 100, 100) if hp_auto else (180, 80, 80))
             else:
-                hp_icon = font_small.render('??', True, (100, 100, 100))
+                hp_icon = font_small.render('HP', True, (100, 100, 100))
             hp_icon_rect = hp_icon.get_rect(center=hp_slot_rect.center)
             screen.blit(hp_icon, hp_icon_rect)
         
@@ -5991,7 +6872,7 @@ class GameScreen:
         
         # 포션 자동 사용 활성화 표시 (작게 노란색)
         if hp_count > 0 and hp_auto:
-            auto_icon = font_tiny.render('?', True, (255, 255, 100))
+            auto_icon = font_tiny.render('O', True, (255, 255, 100))
             screen.blit(auto_icon, (panel_x + slot_size - 18, potion_y + 2))
         
         # MP 포션
@@ -6018,9 +6899,9 @@ class GameScreen:
             screen.blit(self.mp_potion_img_cached, (panel_x + slot_size + slot_spacing + 4, potion_y + 4))
         else:
             if mp_count > 0:
-                mp_icon = font_small.render('??', True, (100, 100, 255) if mp_auto else (80, 80, 180))
+                mp_icon = font_small.render('MP', True, (100, 100, 255) if mp_auto else (80, 80, 180))
             else:
-                mp_icon = font_small.render('??', True, (100, 100, 100))
+                mp_icon = font_small.render('MP', True, (100, 100, 100))
             mp_icon_rect = mp_icon.get_rect(center=mp_slot_rect.center)
             screen.blit(mp_icon, mp_icon_rect)
         
@@ -6034,7 +6915,7 @@ class GameScreen:
         
         # 포션 자동 사용 활성화 표시 (작게 노란색)
         if mp_count > 0 and mp_auto:
-            auto_icon = font_tiny.render('?', True, (255, 255, 100))
+            auto_icon = font_tiny.render('O', True, (255, 255, 100))
             screen.blit(auto_icon, (panel_x + slot_size + slot_spacing + slot_size - 18, potion_y + 2))
         
         # 스킬 및 버프 표시 (8개) - 패널 아래 위치 (패널 30픽셀 아래)
@@ -6066,9 +6947,32 @@ class GameScreen:
                     icon_rect = icon_text.get_rect(center=slot_rect.center)
                     screen.blit(icon_text, icon_rect)
                 
-                # 슬롯 번호 표시
-                slot_num_text = font_tiny.render(str(i + 1), True, (200, 200, 220))
-                screen.blit(slot_num_text, (panel_x + 4, skill_y + 4))
+                # 쿨타임 표시
+                cooldown_remaining = self.skill_engine.get_cooldown_remaining(skill['id'])
+                if cooldown_remaining > 0:
+                    # 반투명 검은색 오버레이
+                    cooldown_surf = pygame.Surface((slot_size - 8, slot_size - 8))
+                    cooldown_surf.set_alpha(180)
+                    cooldown_surf.fill((0, 0, 0))
+                    screen.blit(cooldown_surf, (panel_x + 4, skill_y + 4))
+                    
+                    # 쿨타임 텍스트 (중앙)
+                    cooldown_text = font_small.render(f'{cooldown_remaining:.1f}', True, (255, 100, 100))
+                    cooldown_rect = cooldown_text.get_rect(center=(panel_x + slot_size // 2, skill_y + slot_size // 2))
+                    screen.blit(cooldown_text, cooldown_rect)
+                    
+                    # 쿨타임 진행 바 (상단)
+                    skill_cooldown = skill.get('cooldown', 0)
+                    if skill_cooldown > 0:
+                        cooldown_progress = 1 - (cooldown_remaining / skill_cooldown)
+                        bar_width = int((slot_size - 8) * cooldown_progress)
+                        if bar_width > 0:
+                            pygame.draw.rect(screen, (100, 255, 100), 
+                                           (panel_x + 4, skill_y + 4, bar_width, 4))
+                
+                # F키 표시
+                key_text = font_tiny.render(f'F{i + 1}', True, (255, 255, 100))
+                screen.blit(key_text, (panel_x + 4, skill_y + 4))
                 
                 # 스킬 이름 (텍스트로 표시)
                 name_text = font_small.render(skill['name'], True, (220, 220, 240))
@@ -6104,7 +7008,7 @@ class GameScreen:
                 if icon:
                     icon_text = font_small.render(icon, True, (255, 215, 0))
                 else:
-                    icon_text = font_small.render('?', True, (255, 215, 0))
+                    icon_text = font_small.render('O', True, (255, 215, 0))
                 icon_rect = icon_text.get_rect(center=slot_rect.center)
                 screen.blit(icon_text, icon_rect)
                 
@@ -6152,39 +7056,35 @@ class GameScreen:
             grades_data = self.get_mercenary_grades()
             
             for merc in self.mercenaries:
-                # 용병 카드 배경
-                merc_card = pygame.Rect(panel_x, merc_y, 250, 70)
+                # 용병 카드 배경 (높이 줄임: 70 -> 50)
+                merc_card = pygame.Rect(panel_x, merc_y, 250, 50)
                 grade_color = grades_data[merc['grade']]['color']
                 
                 # 카드 배경 그리기
                 pygame.draw.rect(screen, (30, 30, 40), merc_card, border_radius=8)
                 pygame.draw.rect(screen, grade_color, merc_card, 2, border_radius=8)
                 
-                # 용병 이름 + 등급
-                name_text = font_small.render(f"{merc['name']}", True, grade_color)
-                screen.blit(name_text, (panel_x + 8, merc_y + 8))
+                # 첫 줄: [등급] 용병이름 (왼쪽) + 쿨타임 (오른쪽)
+                grade_name_text = font_small.render(f"[{merc['grade']}] {merc['name']}", True, grade_color)
+                screen.blit(grade_name_text, (panel_x + 8, merc_y + 8))
                 
-                grade_text = font_tiny.render(f"[{merc['grade']}등급]", True, grade_color)
-                screen.blit(grade_text, (panel_x + 8, merc_y + 26))
-                
-                # 공격 쿨타임 표시 (현재 쿨타임 - 최대 쿨타임)
-                grades_data = self.get_mercenary_grades()
+                # 공격 쿨타임 표시 (오른쪽 정렬)
                 attack_cooldown = grades_data[merc['grade']]['attack_speed']
                 remaining_cooldown = max(0, attack_cooldown - merc.get('attack_timer', 0))
                 cooldown_text = font_tiny.render(
-                    f"쿨타임: {remaining_cooldown:.1f}초",
+                    f"{remaining_cooldown:.1f}초",
                     True, (100, 255, 150) if remaining_cooldown < 1.0 else (180, 180, 180)
                 )
-                screen.blit(cooldown_text, (panel_x + 160, merc_y + 8))
+                screen.blit(cooldown_text, (panel_x + 200, merc_y + 8))
                 
-                # 용병 능력치 표시 (힘, 치명)
+                # 둘째 줄: 능력치 (공격력, 치명)
                 stats_text = font_tiny.render(
                     f"공격력:{merc['stats']['strength']} 치명:{merc['stats']['critical']}%",
                     True, (180, 180, 180)
                 )
-                screen.blit(stats_text, (panel_x + 8, merc_y + 44))
+                screen.blit(stats_text, (panel_x + 8, merc_y + 28))
                 
-                merc_y += 80
+                merc_y += 60  # 간격 조정 (80 -> 60)
     
     def draw_first_pack_confirm(self, screen):
         """첫 번째 팩 구매 확인 화면"""
@@ -6204,13 +7104,13 @@ class GameScreen:
         pygame.draw.rect(screen, (255, 215, 0), confirm_rect, 3, border_radius=15)
         
         # 제목
-        title_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 24)
+        title_font = self.korean_font_large
         title_text = title_font.render('첫구매 팩', True, (255, 215, 0))
         title_rect = title_text.get_rect(center=(confirm_x + confirm_width // 2, confirm_y + 35))
         screen.blit(title_text, title_rect)
         
         # 내용 표시
-        msg_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
+        msg_font = self.korean_font
         content_y = confirm_y + 75
         
         content1 = msg_font.render('용병 A등급 1개', True, (150, 255, 150))
@@ -6222,7 +7122,7 @@ class GameScreen:
         screen.blit(content2, content2_rect)
         
         # 가격
-        price_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 20)
+        price_font = self.korean_font_medium_20
         price_text = price_font.render('다이아 500개', True, (100, 200, 255))
         price_rect = price_text.get_rect(center=(confirm_x + confirm_width // 2, content_y + 70))
         screen.blit(price_text, price_rect)
@@ -6268,13 +7168,13 @@ class GameScreen:
         pygame.draw.rect(screen, (150, 150, 180), confirm_rect, 3, border_radius=15)
         
         # 제목
-        title_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 24)
+        title_font = self.korean_font_large
         title_text = title_font.render('로그아웃', True, (255, 200, 100))
         title_rect = title_text.get_rect(center=(confirm_x + confirm_width // 2, confirm_y + 40))
         screen.blit(title_text, title_rect)
         
         # 질문
-        msg_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 18)
+        msg_font = self.korean_font_medium
         msg_text = msg_font.render('로그아웃 하시겠습니까?', True, (200, 200, 220))
         msg_rect = msg_text.get_rect(center=(confirm_x + confirm_width // 2, confirm_y + 90))
         screen.blit(msg_text, msg_rect)
@@ -6359,7 +7259,7 @@ class GameScreen:
             if bonus.get('regeneration'): bonus_parts.append(f"재생 +{bonus['regeneration']}")
             
             for part in bonus_parts:
-                part_text = self.korean_font_small.render(f"  ? {part}", True, (200, 200, 200))
+                part_text = self.korean_font_small.render(f"{part}", True, (200, 200, 200))
                 screen.blit(part_text, (tooltip_x + 10, y_offset))
                 y_offset += 18
             
@@ -6372,17 +7272,17 @@ class GameScreen:
         
         # 디버프 설명
         debuff_info = {
-            'fear': ('공포의', f'공포 {self.special_value}% 증가', '공포의 빠져 플레이어의 공격력이 감소합니다.'),
-            'blind': ('빛의', f'빛의 {self.special_value}% 증가', '빛의 빠져 플레이어의 명중률이 50% 감소합니다.'),
-            'curse': ('저주의', f'저주에 의한 피해 {self.special_value}% 증가', '저주의 빠져 플레이어의 체력이 5% 감소합니다.'),
-            'freeze': ('빙결의', f'빙결 {self.special_value}% 증가', '빙결에 걸리면 움직임이 100% 멈춥니다. (2초 지속)'),
-            'poison': ('독의', f'독에 의한 피해 {self.special_value}% 증가', '독에 걸리면 체력이 10% 감소합니다.'),
-            'darkness': ('암흑의', f'암흑 {self.special_value}% 증가', '암흑에 걸리면 명중률이 20% 감소합니다.'),
-            'chaos': ('혼돈의', '운이 좋지 않음', '운이 좋지 않아 예측할 수 없습니다.'),
-            'blackout': ('암전의', '암전', '암전에 걸리면 시야가 완전히 가려집니다.'),
-            'evasion': ('황금의', f'회피 {self.special_value}회', '회피율이 증가합니다. (일시적 효과)'),
-            'escape': ('도망의', f'{self.special_value}% 확률 도망', '도망칠 확률이 증가합니다.'),
-            'reflect': ('반사의', f'{self.special_value}% 피해 반사', '받는 피해를 일정 비율 반사합니다.')
+            'fear': ('공포의 벽', f'공격력 {self.special_value}% 감소', '공포의 빠져 플레이어의 공격력이 감소합니다.'),
+            'blind': ('빛의 분노', f'빛의 {self.special_value}% 증가', '빛의 빠져 플레이어의 명중률이 50% 감소합니다.'),
+            'curse': ('저주 인형', f'저주에 의한 피해 {self.special_value}% 증가', '저주의 빠져 플레이어의 체력이 5% 감소합니다.'),
+            'freeze': ('빙결', f'자동 사냥 쿨타임 {self.special_value}% 증가', '빙결에 걸리면 움직임이 100% 멈춥니다. (2초 지속)'),
+            'poison': ('중독', f'독에 의한 피해 {self.special_value}% 증가', '독에 걸리면 체력이 10% 감소합니다.'),
+            'darkness': ('암흑의 힘', f'암흑 {self.special_value}% 증가', '암흑에 걸리면 명중률이 20% 감소합니다.'),
+            'chaos': ('혼돈', '운이 좋지 않음', '운이 좋지 않아 예측할 수 없습니다.'),
+            'blackout': ('암전', '암전', '암전에 걸리면 시야가 완전히 가려집니다.'),
+            'evasion': ('황금', f'공격시 골드 획득량 2배', '공격시 도벽 능력치의 2배만큼 골드를 획득합니다.'),
+            'escape': ('도망', f'{self.special_value}% 확률 도망', '도망칠 확률이 증가합니다.'),
+            'reflect': ('반사', f'{self.special_value}% 피해 반사', '받는 피해를 일정 비율 반사합니다.')
         }
         
         if self.special_ability not in debuff_info:
@@ -6670,14 +7570,14 @@ class GameScreen:
         pygame.draw.rect(screen, (100, 150, 255), popup_rect, 3, border_radius=15)
         
         # 폰트
-        font_large = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 28)
-        font_medium = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 20)
-        font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
+        font_large = self.korean_font_xl
+        font_medium = self.korean_font_medium_20
+        font_small = self.korean_font
         
         y_offset = popup_y + 30
         
         # 제목
-        title_text = font_large.render('? 유물 획득!', True, (255, 215, 0))
+        title_text = font_large.render('유물 획득!', True, (255, 215, 0))
         title_rect = title_text.get_rect(center=(popup_x + popup_width // 2, y_offset))
         screen.blit(title_text, title_rect)
         y_offset += 60
@@ -6694,7 +7594,7 @@ class GameScreen:
             icon_rect = pygame.Rect(popup_x + popup_width // 2 - 50, y_offset, 100, 100)
             pygame.draw.rect(screen, (80, 80, 100), icon_rect, border_radius=10)
             pygame.draw.rect(screen, (150, 150, 200), icon_rect, 2, border_radius=10)
-            icon_text = font_large.render('?', True, (200, 200, 220))
+            icon_text = font_large.render('O', True, (200, 200, 220))
             icon_text_rect = icon_text.get_rect(center=icon_rect.center)
             screen.blit(icon_text, icon_text_rect)
         
@@ -6737,6 +7637,64 @@ class GameScreen:
         screen.blit(discard_text, discard_text_rect)
         self.artifact_discard_button = discard_button_rect
     
+    def draw_inventory_item_popup(self, screen):
+        """인벤토리 아이템 선택 팝업 화면에 표시"""
+        popup_width = 350
+        popup_height = 250
+        popup_x = (self.width - popup_width) // 2
+        popup_y = (self.height - popup_height) // 2
+        
+        # 오버레이
+        overlay = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 150))
+        screen.blit(overlay, (0, 0))
+        
+        # 팝업 배경
+        popup_rect = pygame.Rect(popup_x, popup_y, popup_width, popup_height)
+        pygame.draw.rect(screen, (50, 50, 65), popup_rect, border_radius=12)
+        pygame.draw.rect(screen, (120, 150, 200), popup_rect, 3, border_radius=12)
+        
+        # 폰트
+        font_large = self.korean_font_large
+        font_medium = self.korean_font
+        
+        y_offset = popup_y + 30
+        
+        # 아이템 정보 가져오기
+        item_data = self.inventory.get(self.pending_inventory_item)
+        if not item_data:
+            return
+        
+        # 제목
+        title_text = font_large.render(item_data['name'], True, (200, 220, 255))
+        title_rect = title_text.get_rect(center=(popup_x + popup_width // 2, y_offset))
+        screen.blit(title_text, title_rect)
+        y_offset += 50
+        
+        # 개수 표시
+        count_text = font_medium.render(f'개수: {item_data["count"]}개', True, (180, 180, 200))
+        count_rect = count_text.get_rect(center=(popup_x + popup_width // 2, y_offset))
+        screen.blit(count_text, count_rect)
+        y_offset += 50
+        
+        # 사용 버튼
+        use_button_rect = pygame.Rect(popup_x + 40, y_offset, 120, 45)
+        pygame.draw.rect(screen, (60, 120, 200), use_button_rect, border_radius=8)
+        pygame.draw.rect(screen, (100, 160, 255), use_button_rect, 2, border_radius=8)
+        use_text = font_medium.render('사용', True, (255, 255, 255))
+        use_text_rect = use_text.get_rect(center=use_button_rect.center)
+        screen.blit(use_text, use_text_rect)
+        self.inventory_use_button = use_button_rect
+        
+        # 폐기 버튼
+        discard_button_rect = pygame.Rect(popup_x + 190, y_offset, 120, 45)
+        pygame.draw.rect(screen, (150, 60, 60), discard_button_rect, border_radius=8)
+        pygame.draw.rect(screen, (200, 100, 100), discard_button_rect, 2, border_radius=8)
+        discard_text = font_medium.render('폐기', True, (255, 255, 255))
+        discard_text_rect = discard_text.get_rect(center=discard_button_rect.center)
+        screen.blit(discard_text, discard_text_rect)
+        self.inventory_discard_button = discard_button_rect
+    
     def draw_equipment_popup(self, screen):
         """장비 획득 팝업 화면에 표시"""
         popup_width = 420
@@ -6750,9 +7708,9 @@ class GameScreen:
         pygame.draw.rect(screen, (255, 255, 255), popup_rect, 3)
         
         # 폰트
-        font_large = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 22)
-        font_medium = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
-        font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 12)
+        font_large = self.korean_font_large
+        font_medium = self.korean_font
+        font_small = self.korean_font_tiny
         
         y_offset = popup_y + 30
         
@@ -6838,9 +7796,9 @@ class GameScreen:
                 if diff > 0:
                     # 행운 확률은 소수점 2자리까지 표시
                     if stat_key == 'luck':
-                        stat_line += f" (��{diff:.2f}{suffix})"
+                        stat_line += f" (증가{diff:.2f}{suffix})"
                     else:
-                        stat_line += f" (��{diff}{suffix})"
+                        stat_line += f" (증가{diff}{suffix})"
                     stat_color = (100, 255, 100)  # 증가 (초록)
                 elif diff < 0:
                     # 행운 확률은 소수점 2자리까지 표시
@@ -6919,9 +7877,9 @@ class GameScreen:
         pygame.draw.rect(screen, (40, 40, 60), popup_rect, border_radius=10)
         pygame.draw.rect(screen, (255, 215, 0), popup_rect, 3, border_radius=10)
         
-        font_large = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 24)
-        font_medium = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 18)
-        font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+        font_large = self.korean_font_large
+        font_medium = self.korean_font_medium
+        font_small = self.korean_font_small
         
         title = font_large.render('스킬 장착 팝업', True, (255, 215, 0))
         screen.blit(title, (popup_x + (popup_width - title.get_width()) // 2, popup_y + 20))
@@ -6940,7 +7898,7 @@ class GameScreen:
             # 스킬 아이콘이 없을 때 텍스트 위치 조정
             skill_name_x = popup_x + 30
         
-        skill_name = font_medium.render(f"{self.pending_skill.get('icon', '??')} {self.pending_skill['name']}", True, (255, 255, 100))
+        skill_name = font_medium.render(f"{self.pending_skill.get('icon', 'O')} {self.pending_skill['name']}", True, (255, 255, 100))
         screen.blit(skill_name, (skill_name_x, y_offset + 12))
         y_offset += 55
         
@@ -7267,9 +8225,9 @@ class GameScreen:
         pygame.draw.rect(screen, (100, 255, 100), popup_rect, 3, border_radius=10)
         
         # 텍스트
-        font_title = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 28)
-        font_text = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 18)
-        font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+        font_title = self.korean_font_xl
+        font_text = self.korean_font_medium
+        font_small = self.korean_font_small
         
         title = font_title.render('퀘스트', True, (255, 215, 0))
         screen.blit(title, (popup_x + 20, popup_y + 15))
@@ -7428,6 +8386,10 @@ class GameScreen:
         """설정 팝업 열기"""
         self.active_popup = 'settings'
     
+    def open_build_popup(self):
+        """빌드(스킬트리) 팝업 열기"""
+        self.active_popup = 'build'
+    
     def close_popup(self):
         """팝업 닫기"""
         # 설정 팝업인 경우 설정 저장
@@ -7445,24 +8407,40 @@ class GameScreen:
         
         # 스킬 중복 구매 여부 확인
         if self.has_skill(skill_id):
-            print(f"스킬 {skill['name']}을(를) 이미 보유하고 있습니다.")
+            self.add_notification(f"스킬 {skill['name']}을(를) 이미 보유하고 있습니다.", 2.0, (255, 200, 100))
             return
         
-        # 다이아몬드 부족 여부 확인
-        if self.diamond < skill['price']:
-            print(f"다이아몬드가 부족합니다. 필요: {skill['price']}, 보유: {self.diamond}")
-            return
+        # 가격 타입에 따라 자금 확인 및 차감
+        price_type = skill.get('shop_price_type', 'diamond')
+        gold_price = skill.get('shop_gold_price', 0)
+        diamond_price = skill.get('shop_diamond_price', skill['price'])
         
-        # 다이아몬드 차감
-        self.diamond -= skill['price']
-        self.db.update_gold(self.user['id'], self.gold, self.diamond)
+        if price_type == 'gold':
+            if self.gold < gold_price:
+                self.add_notification(f"골드가 부족합니다. 필요: {gold_price:,}, 보유: {self.gold:,}", 2.0, (255, 100, 100))
+                return
+            self.gold -= gold_price
+        elif price_type == 'diamond':
+            if self.diamond < diamond_price:
+                self.add_notification(f"다이아가 부족합니다. 필요: {diamond_price:,}, 보유: {self.diamond:,}", 2.0, (255, 100, 100))
+                return
+            self.diamond -= diamond_price
+        elif price_type == 'both':
+            if self.gold < gold_price or self.diamond < diamond_price:
+                self.add_notification(f"자금이 부족합니다. 골드: {gold_price:,}, 다이아: {diamond_price:,}", 2.0, (255, 100, 100))
+                return
+            self.gold -= gold_price
+            self.diamond -= diamond_price
+        
+        # DB 업데이트
+        self.update_gold_db()
         
         # 소유한 스킬 목록에 추가 (중복 구매 방지)
         self.owned_skills.append(skill)
         self.save_skills()
         
-        print(f"스킬 구매 완료: {skill['name']}")
-        self.close_popup()  # 팝업 닫기
+        self.add_notification(f"스킬 구매 완료: {skill['name']}", 2.0, (100, 255, 100))
+        # 팝업은 닫지 않고 계속 쇼핑 가능하도록 유지
     
     def equip_skill_to_slot(self, slot_idx):
         """스킬을 슬롯에 장착"""
@@ -7486,7 +8464,7 @@ class GameScreen:
         if self.pending_skill:
             # 다이아몬드 환불
             self.diamond += self.pending_skill['price']
-            self.db.update_gold(self.user['id'], self.gold, self.diamond)
+            self.update_gold_db()
             self.pending_skill = None
     
     def calculate_potion_price(self, potion_id, base_price):
@@ -7545,26 +8523,160 @@ class GameScreen:
                 'heal_mp': potion_data.get('heal_mp', 0)
             }
         
+        # [권력가] 상점 10% 할인
+        if self.character_job == '권력가':
+            current_price = int(current_price * 0.9)
+        
         # 골드 차감
         self.gold -= current_price
-        self.db.update_gold(self.user['id'], self.gold, self.diamond)
+        self.update_gold_db()
         
         # 인벤토리 DB 저장
+        save_id = self.character['id'] if self.character else self.user['id']
+        use_character_id = self.character is not None
         self.db.save_inventory_item(
-            self.user['id'],
+            save_id,
+            potion_id,
+            self.inventory[potion_id]['count'],
+            self.inventory[potion_id]['auto_use'],
+            self.inventory[potion_id]['threshold'],
+            use_character_id=use_character_id
+        )
+        
+        print(f"{potion_data['name']} 구매 완료! (개수: {self.inventory[potion_id]['count']}개, 가격: {current_price}골드)")
+    
+    def buy_potion_bulk(self, potion_id, count):
+        """포션 일괄 구매 (1개, 10개, 100개)"""
+        # DB에서 아이템 정보 가져오기
+        potion_data = self.db.get_item_by_id(potion_id)
+        if not potion_data:
+            print(f"아이템 정보를 찾을 수 없습니다: {potion_id}")
+            return
+        
+        # 현재 포션 가격 계산 (단가)
+        unit_price = self.calculate_potion_price(potion_id, potion_data['base_price'])
+        
+        # [권력가] 상점 10% 할인
+        if self.character_job == '권력가':
+            unit_price = int(unit_price * 0.9)
+        
+        # 총 가격 계산
+        total_price = unit_price * count
+        
+        # 골드 부족 여부 확인
+        if self.gold < total_price:
+            self.add_notification(f"골드가 부족합니다! (필요: {self.format_number(total_price)})", 2.0, (255, 100, 100))
+            print(f"골드가 부족합니다. 필요: {total_price}, 보유: {int(self.gold)}")
+            return
+        
+        # 인벤토리 최대 수량 확인
+        max_stack = potion_data.get('max_stack', 999)
+        current_count = self.inventory.get(potion_id, {}).get('count', 0)
+        
+        # 구매 가능한 수량 계산
+        available_space = max_stack - current_count
+        if available_space <= 0:
+            self.add_notification(f"{potion_data['name']}을(를) 더 이상 보유할 수 없습니다. (최대: {max_stack}개)", 2.0, (255, 100, 100))
+            return
+        
+        # 실제 구매 수량 (공간이 부족하면 가능한 만큼만)
+        actual_count = min(count, available_space)
+        actual_total_price = unit_price * actual_count
+        
+        # 인벤토리 업데이트
+        if potion_id in self.inventory:
+            self.inventory[potion_id]['count'] += actual_count
+        else:
+            # 새로운 아이템 추가
+            self.inventory[potion_id] = {
+                'name': potion_data['name'],
+                'count': actual_count,
+                'auto_use': False,
+                'threshold': 0.5,
+                'heal_hp': potion_data.get('heal_hp', 0),
+                'heal_mp': potion_data.get('heal_mp', 0)
+            }
+        
+        # 골드 차감
+        self.gold -= actual_total_price
+        self.update_gold_db()
+        
+        # 인벤토리 DB 저장
+        character_id = self.character['id'] if self.character else self.user['id']
+        user_id = self.user['id']
+        self.db.save_inventory_item(
+            character_id,
+            user_id,
             potion_id,
             self.inventory[potion_id]['count'],
             self.inventory[potion_id]['auto_use'],
             self.inventory[potion_id]['threshold']
         )
         
-        print(f"{potion_data['name']} 구매 완료! (개수: {self.inventory[potion_id]['count']}개, 가격: {current_price}골드)")
+        # 알림 표시
+        if actual_count < count:
+            self.add_notification(f"{potion_data['name']} {actual_count}개 구매 (공간 부족)", 2.0, (255, 200, 100))
+        else:
+            self.add_notification(f"{potion_data['name']} {actual_count}개 구매 완료!", 2.0, (100, 255, 100))
+        
+        print(f"{potion_data['name']} {actual_count}개 구매 완료! (총 가격: {actual_total_price}골드)")
     
     def use_potion(self, potion_id):
         """포션 사용"""
-        # 플레이어가 죽었으면 사용 불가
+        # 부활의 시약은 죽었을 때만 사용 가능
+        if potion_id == 'reagent_potion_01':
+            if not self.is_dead:
+                self.add_notification("부활의 시약은 사망 시에만 사용할 수 있습니다.", 2.0, (255, 100, 100))
+                return
+            
+            if potion_id not in self.inventory or self.inventory[potion_id]['count'] <= 0:
+                return
+            
+            # 부활 처리
+            self.is_dead = False
+            self.player_hp = self.player_max_hp
+            self.player_mp = self.player_max_mp
+            self.death_timer = 0
+            
+            # 원래 능력치 복원
+            if hasattr(self, 'original_max_hp'):
+                delattr(self, 'original_max_hp')
+            if hasattr(self, 'original_max_mp'):
+                delattr(self, 'original_max_mp')
+            if hasattr(self, 'original_attack'):
+                delattr(self, 'original_attack')
+            
+            # 능력치 재계산
+            self.calculate_total_stats()
+            
+            # 아이템 개수 감소
+            character_id = self.character['id'] if self.character else self.user['id']
+            user_id = self.user['id']
+            self.inventory[potion_id]['count'] -= 1
+            if self.inventory[potion_id]['count'] > 0:
+                self.db.save_inventory_item(
+                    character_id,
+                    user_id,
+                    potion_id,
+                    self.inventory[potion_id]['count'],
+                    self.inventory[potion_id]['auto_use'],
+                    self.inventory[potion_id]['threshold']
+                )
+            else:
+                self.db.save_inventory_item(character_id, user_id, potion_id, 0, False, 0.5)
+                del self.inventory[potion_id]
+            
+            # DB 저장
+            self.save_all_data()
+            
+            # 알림
+            self.add_notification("부활의 시약으로 부활했습니다!", 3.0, (100, 255, 100))
+            self.floating_messages.append(('부활!', self.width // 2 - 50, 200, 3.0, (255, 215, 0)))
+            return
+        
+        # 플레이어가 죽었으면 일반 아이템 사용 불가
         if self.is_dead:
-            self.add_notification("? 플레이어가 죽었으면 아이템을 사용할 수 없습니다.", 2.0, (255, 100, 100))
+            self.add_notification("플레이어가 죽었으면 아이템을 사용할 수 없습니다.", 2.0, (255, 100, 100))
             return
         
         if potion_id not in self.inventory or self.inventory[potion_id]['count'] <= 0:
@@ -7584,18 +8696,27 @@ class GameScreen:
         if potion.get('heal_hp', 0) > 0:
             if self.player_hp >= self.player_max_hp:
                 print("체력이 이미 최대입니다.")
-                if not is_potion:  # potion 유형이 아닐 때만 ��� ���
+                if not is_potion:  # potion 유형이 아닐 때만
                     return
             else:
-                self.player_hp = min(self.player_hp + potion['heal_hp'], self.player_max_hp)
-                print(f"체력 {potion['heal_hp']} 회복! (현재: {self.player_hp}/{self.player_max_hp})")
+                heal_amount = potion['heal_hp']
+                
+                # [연금술사] 금단의 혼합식: 체력 물약 회복량 +50 + 신앙 숙련도당 +10
+                if self.character_job == '연금술사':
+                    faith_data = self.job_proficiency.get('faith', {})
+                    faith_level = faith_data.get('level', 0) if isinstance(faith_data, dict) else 0
+                    bonus_heal = 50 + faith_level * 10
+                    heal_amount += bonus_heal
+                
+                self.player_hp = min(self.player_hp + heal_amount, self.player_max_hp)
+                print(f"체력 {heal_amount} 회복! (현재: {self.player_hp}/{self.player_max_hp})")
                 item_used = True
         
         # 마나 회복
         if potion.get('heal_mp', 0) > 0:
             if self.player_mp >= self.player_max_mp:
                 print("마나가 이미 최대입니다.")
-                if not is_potion:  # potion 유형이 아닐 때만 ��� ���
+                if not is_potion:  # potion 유형이 아닐 때만
                     return
             else:
                 self.player_mp = min(self.player_mp + potion['heal_mp'], self.player_max_mp)
@@ -7617,9 +8738,12 @@ class GameScreen:
         self.inventory[potion_id]['count'] -= 1
         
         # DB 저장
+        character_id = self.character['id'] if self.character else self.user['id']
+        user_id = self.user['id']
         if self.inventory[potion_id]['count'] > 0:
             self.db.save_inventory_item(
-                self.user['id'],
+                character_id,
+                user_id,
                 potion_id,
                 self.inventory[potion_id]['count'],
                 self.inventory[potion_id]['auto_use'],
@@ -7627,7 +8751,7 @@ class GameScreen:
             )
         else:
             # 0개일 때는 DB에서 삭제
-            self.db.save_inventory_item(self.user['id'], potion_id, 0, False, 0.5)
+            self.db.save_inventory_item(character_id, user_id, potion_id, 0, False, 0.5)
         
         # 0개일 때는 인벤토리에서 삭제
         if self.inventory[potion_id]['count'] <= 0:
@@ -7644,8 +8768,11 @@ class GameScreen:
                 self.inventory[potion_id]['threshold'] = self.potion_auto_use_threshold
             
             # DB 저장
+            character_id = self.character['id'] if self.character else self.user['id']
+            user_id = self.user['id']
             self.db.save_inventory_item(
-                self.user['id'],
+                character_id,
+                user_id,
                 potion_id,
                 self.inventory[potion_id]['count'],
                 self.inventory[potion_id]['auto_use'],
@@ -7726,7 +8853,7 @@ class GameScreen:
                 'id': passive_info['effect'],
                 'name': passive_info['name'],
                 'description': passive_info['description'],
-                'icon': '?',
+                'icon': 'icons/skills/' + passive_info['effect'] + '.png',
                 'type': 'passive',
                 'price': 0  # 직업 패시브 스킬은 가격 없음
             })
@@ -7762,8 +8889,10 @@ class GameScreen:
         self.add_system_log(f"장착: {len([s for s in self.equipped_skills if s])}개, 소유: {len(self.owned_skills)}개 스킬 로드")
     
     def load_inventory(self):
-        """인벤토리 DB에서 로드"""
-        inventory_items = self.db.load_player_inventory(self.user['id'])
+        """인벤토리 DB에서 로드 (캐릭터별)"""
+        load_id = self.character['id'] if self.character else self.user['id']
+        use_character_id = self.character is not None
+        inventory_items = self.db.load_player_inventory(load_id, use_character_id=use_character_id)
         
         # 인벤토리 초기화
         self.inventory = {}
@@ -7782,10 +8911,14 @@ class GameScreen:
         self.add_system_log(f"{len(self.inventory)}개 인벤토리 아이템 로드")
     
     def save_inventory(self):
-        """인벤토리 DB에 저장"""
+        """인벤토리 DB에 저장 (캐릭터별)"""
+        character_id = self.character['id'] if self.character else self.user['id']
+        user_id = self.user['id']
+        
         for item_id, item_data in self.inventory.items():
             self.db.save_inventory_item(
-                self.user['id'],
+                character_id,
+                user_id,
                 item_id,
                 item_data['count'],
                 item_data['auto_use'],
@@ -7827,11 +8960,11 @@ class GameScreen:
         # 전설 등급 아이템 능력치 생성
         stats = self.generate_random_stats(multiplier)
         
-        # 판타지 이름 생성
-        fantasy_name = self.generate_fantasy_name()
+        # 판타지 이름 생성 (ItemSystem 사용)
+        fantasy_name = self.item_system.generate_fantasy_name()
         item_name = fantasy_name
         
-        # 음악 재생 목록�
+        # 음악 재생 목록
         if slot_key in self.equipped_items:
             old_item_id = self.equipped_items[slot_key]['id']
             self.db.delete_equipment(old_item_id)
@@ -7841,8 +8974,13 @@ class GameScreen:
         stats_with_rarity['rarity_name'] = rarity_id
         stats_with_rarity['rarity_color'] = rarity_color
         
+        # 캐릭터 ID와 사용자 ID 결정
+        character_id = self.character['id'] if self.character else self.user['id']
+        user_id = self.user['id']
+        
         new_item_id = self.db.add_equipment(
-            self.user['id'],
+            character_id,
+            user_id,
             slot_key,
             item_name,
             **stats_with_rarity
@@ -7873,23 +9011,28 @@ class GameScreen:
         self.db.save_first_purchase_pack_status(self.user['id'], True)
         
         # 골드/다이아몬드 업데이트
-        self.db.update_gold(self.user['id'], self.gold, self.diamond)
+        self.update_gold_db()
         
         print(f"첫 번째 팩 구매 완료 (A등급 용병 + 전설 등급 무기)")
     
     def save_mercenaries(self):
-        """용병 데이터 저장"""
+        """용병 데이터 저장 (캐릭터별)"""
         import json
+        save_id = self.character['id'] if self.character else self.user['id']
+        use_character_id = self.character is not None
+        
         mercenary_data = json.dumps({
             'mercenaries': self.mercenaries,
             'draw_count': self.mercenary_draw_count
         })
-        self.db.save_mercenary_data(self.user['id'], mercenary_data)
+        self.db.save_mercenary_data(save_id, mercenary_data, use_character_id=use_character_id)
     
     def load_mercenaries(self):
-        """용병 데이터 로드"""
+        """용병 데이터 로드 (캐릭터별)"""
         import json
-        mercenary_data = self.db.get_mercenary_data(self.user['id'])
+        load_id = self.character['id'] if self.character else self.user['id']
+        use_character_id = self.character is not None
+        mercenary_data = self.db.get_mercenary_data(load_id, use_character_id=use_character_id)
         if mercenary_data:
             try:
                 data = json.loads(mercenary_data)
@@ -7926,163 +9069,231 @@ class GameScreen:
         # 테두리 (밝은 녹색)
         pygame.draw.rect(screen, (100, 255, 100), popup_rect, 3, border_radius=10)
         
-        font_title = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 32)
-        font_text = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 22)
-        font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
+        font_title = self.korean_font_xl
+        font_text = self.korean_font_medium
+        font_small = self.korean_font_small
         
         # 닫기 버튼 표시 (ESC 키로 닫기)
         
-        # 내용 영역 (스크롤 영역)
-        content_area = pygame.Rect(popup_x + 20, popup_y + 60, popup_width - 40, popup_height - 80)
-        
-        # 스크롤 오프셋 계산 및 적용
-        content_surface = pygame.Surface((content_area.width, max(content_area.height, popup_height * 2)), pygame.SRCALPHA)
-        content_surface.fill((255, 255, 255, 0))
-        
         if self.active_popup == 'conqueror':
             # 정복자 팝업
-            title = font_title.render('정복자', True, (255, 255, 255))
-            screen.blit(title, (popup_x + 20, popup_y + 15))
+            title = font_title.render('정복자', True, (255, 215, 100))
+            screen.blit(title, (popup_x + popup_width//2 - title.get_width()//2, popup_y + 10))
             
-            # 내용 그리기
-            y_offset = 10
+            # 미사용 포인트 고정 표시 (상단 우측)
+            points_text = font_text.render(f'미사용 포인트: {self.available_conqueror_points}', True, (200, 220, 255))
+            screen.blit(points_text, (popup_x + popup_width - points_text.get_width() - 20, popup_y + 12))
+            
+            # 탭 시스템 초기화
+            if not hasattr(self, 'conqueror_tab'):
+                self.conqueror_tab = '기본'
+            
+            # 탭 버튼 그리기 (고정 위치, 팝업 내부)
+            tab_width = (popup_width - 40) // 4
+            tab_height = 35
+            tab_y = popup_y + 50
+            tabs = ['기본', '공격', '방어', '지원']
+            
             mouse_pos = pygame.mouse.get_pos()
-            TITLE_HEIGHT = 60
+            for i, tab_name in enumerate(tabs):
+                tab_x = popup_x + 20 + i * tab_width
+                tab_rect = pygame.Rect(tab_x, tab_y, tab_width, tab_height)
+                
+                # 탭 배경
+                if self.conqueror_tab == tab_name:
+                    pygame.draw.rect(screen, (60, 70, 90), tab_rect)
+                    pygame.draw.line(screen, (100, 140, 200), (tab_x, tab_y + tab_height - 2), 
+                                   (tab_x + tab_width, tab_y + tab_height - 2), 3)
+                else:
+                    pygame.draw.rect(screen, (40, 50, 70), tab_rect)
+                
+                # 탭 텍스트
+                tab_text = font_small.render(tab_name, True, (200, 200, 200) if self.conqueror_tab == tab_name else (150, 150, 150))
+                text_x = tab_x + tab_width//2 - tab_text.get_width()//2
+                text_y = tab_y + tab_height//2 - tab_text.get_height()//2
+                screen.blit(tab_text, (text_x, text_y))
+                
+                # 탭 클릭 영역 저장
+                setattr(self, f'conqueror_tab_{tab_name}_rect', tab_rect)
+            
+            # 내용 영역 (탭 아래부터 시작)
+            content_y = tab_y + tab_height + 10
+            content_area = pygame.Rect(popup_x + 20, content_y, popup_width - 40, popup_height - (content_y - popup_y) - 20)
+            
+            # 스크롤 오프셋 계산 및 적용
+            content_surface = pygame.Surface((content_area.width, max(content_area.height, popup_height * 2)), pygame.SRCALPHA)
+            content_surface.fill((255, 255, 255, 0))
+            
+            y_offset = 10
+            TITLE_HEIGHT = content_y - popup_y + 10
             BUTTON_MARGIN = 20
             
-            # 남은 가용한 포인트 표시
-            points_bg = pygame.Rect(10, y_offset, content_area.width - 20, 60)
-            pygame.draw.rect(content_surface, (245, 248, 252), points_bg, border_radius=8)
-            pygame.draw.rect(content_surface, (180, 190, 210), points_bg, 2, border_radius=8)
+            # 탭별 스탯 분류
+            all_stats = {
+                '기본': [
+                    ('hp', '체력', self.conqueror_hp, 1000, 10, 'value', (255, 252, 252), (220, 200, 200)),
+                    ('mp', '마력', self.conqueror_mp, 1000, 5, 'value', (252, 252, 255), (200, 200, 220)),
+                    ('regeneration', '재생', self.conqueror_regeneration, 10, 66.1, 'value', (255, 250, 255), (220, 180, 220)),
+                    ('luck', '행운', self.conqueror_luck, 10, 1, 'percent', (255, 252, 255), (220, 200, 220)),
+                ],
+                '공격': [
+                    ('strength', '근력', self.conqueror_strength, 500, 10, 'value', (255, 250, 250), (220, 180, 180)),
+                    ('critical', '치명', self.conqueror_critical, 10, 1, 'percent', (255, 245, 245), (220, 170, 170)),
+                    ('penetration', '불굴', self.conqueror_penetration, 10, 1, 'percent', (245, 245, 255), (170, 170, 220)),
+                ],
+                '방어': [
+                    ('resistance', '저항', self.conqueror_resistance, 100 if self.scarecrow_level > 500 else 10, 0.5, 'percent', (250, 245, 255), (200, 170, 220)),
+                ] + ([('defense', '방어도', self.conqueror_defense, 100, 10, 'value', (240, 240, 255), (190, 190, 220))] if self.scarecrow_level > 1000 else []) + ([('evasion', '회피', self.conqueror_evasion, 40, 0.5, 'percent', (245, 250, 255), (185, 200, 225))] if self.scarecrow_level > 1500 else []),
+                '지원': [
+                    ('thievery', '도벽', self.conqueror_thievery, 100, 10, 'value', (250, 255, 250), (180, 220, 180)),
+                    ('experience', '경험', self.conqueror_experience, 100, 10, 'value', (250, 250, 255), (180, 180, 220)),
+                    ('credit', '신용', self.conqueror_credit, 10, 1, 'percent', (250, 255, 255), (180, 220, 220)),
+                    ('greed', '인색', self.conqueror_greed, 10, 1, 'percent', (255, 255, 245), (220, 220, 170)),
+                ]
+            }
             
-            points_label = font_small.render('남은 포인트', True, (70, 80, 100))
-            content_surface.blit(points_label, (20, y_offset + 12))
-            points_value = font_text.render(str(self.available_conqueror_points), True, (40, 50, 80))
-            content_surface.blit(points_value, (20, y_offset + 32))
-            y_offset += 70
+            stats = all_stats.get(self.conqueror_tab, [])
             
-            # 체력 카드
-            hp_card = pygame.Rect(10, y_offset, content_area.width - 20, 55)
-            pygame.draw.rect(content_surface, (255, 252, 252), hp_card, border_radius=8)
-            pygame.draw.rect(content_surface, (220, 200, 200), hp_card, 2, border_radius=8)
-            
-            hp_label = font_small.render('체력', True, (60, 60, 80))
-            content_surface.blit(hp_label, (20, y_offset + 12))
-            hp_value = font_text.render(f'{self.conqueror_hp} / 100 (+{self.conqueror_hp * 10} HP)', True, (40, 40, 60))
-            content_surface.blit(hp_value, (20, y_offset + 30))
-            
-            # + 버튼
-            btn_x = content_area.width - 75
-            btn_y = y_offset + 10
-            hp_btn = pygame.Rect(btn_x, btn_y, 55, 35)
-            hp_active = self.available_conqueror_points > 0 and self.conqueror_hp < 100
-            self.conqueror_hp_button_rect = pygame.Rect(
-                popup_x + btn_x + BUTTON_MARGIN,
-                popup_y + TITLE_HEIGHT + 10 + y_offset - self.popup_scroll_offset,
-                55, 35
-            )
-            hp_hovered = self.conqueror_hp_button_rect.collidepoint(mouse_pos)
-            
-            if hp_active:
-                pygame.draw.rect(content_surface, (90, 100, 120) if hp_hovered else (70, 80, 110), hp_btn, border_radius=6)
-                plus_hp = font_text.render('+', True, (255, 255, 255))
-            else:
-                pygame.draw.rect(content_surface, (230, 230, 235), hp_btn, border_radius=6)
-                plus_hp = font_text.render('+', True, (180, 180, 190))
-            content_surface.blit(plus_hp, plus_hp.get_rect(center=hp_btn.center))
-            y_offset += 65
-            
-            # 마나 카드
-            mp_card = pygame.Rect(10, y_offset, content_area.width - 20, 55)
-            pygame.draw.rect(content_surface, (252, 252, 255), mp_card, border_radius=8)
-            pygame.draw.rect(content_surface, (200, 200, 220), mp_card, 2, border_radius=8)
-            
-            mp_label = font_small.render('마나', True, (60, 60, 80))
-            content_surface.blit(mp_label, (20, y_offset + 12))
-            mp_value = font_text.render(f'{self.conqueror_mp} / 200 (+{self.conqueror_mp * 5} MP)', True, (40, 40, 60))
-            content_surface.blit(mp_value, (20, y_offset + 30))
-            
-            # + 버튼
-            btn_x = content_area.width - 75
-            btn_y = y_offset + 10
-            mp_btn = pygame.Rect(btn_x, btn_y, 55, 35)
-            mp_active = self.available_conqueror_points > 0 and self.conqueror_mp < 200
-            self.conqueror_mp_button_rect = pygame.Rect(
-                popup_x + btn_x + BUTTON_MARGIN,
-                popup_y + TITLE_HEIGHT + 10 + y_offset - self.popup_scroll_offset,
-                55, 35
-            )
-            mp_hovered = self.conqueror_mp_button_rect.collidepoint(mouse_pos)
-            
-            if mp_active:
-                pygame.draw.rect(content_surface, (90, 100, 120) if mp_hovered else (70, 80, 110), mp_btn, border_radius=6)
-                plus_mp = font_text.render('+', True, (255, 255, 255))
-            else:
-                pygame.draw.rect(content_surface, (230, 230, 235), mp_btn, border_radius=6)
-                plus_mp = font_text.render('+', True, (180, 180, 190))
-            content_surface.blit(plus_mp, plus_mp.get_rect(center=mp_btn.center))
-            y_offset += 65
-            
-            # 기타 스탯 카드들
-            # (stat_id, stat_name, value, max_points, multiplier, display_format, bg, border)
-            stats = [
-                ('strength', '근력', self.conqueror_strength, 100, 10, 'value', (255, 250, 250), (220, 180, 180)),
-                ('thievery', '도벽', self.conqueror_thievery, 100, 10, 'value', (250, 255, 250), (180, 220, 180)),
-                ('experience', '경험', self.conqueror_experience, 100, 10, 'value', (250, 250, 255), (180, 180, 220)),
-                ('regeneration', '재생', self.conqueror_regeneration, 10, 10, 'value', (255, 250, 255), (220, 180, 220)),
-                ('luck', '행운', self.conqueror_luck, 5, 1, 'percent', (255, 252, 255), (220, 200, 220)),
-                ('credit', '신용', self.conqueror_credit, 10, 1, 'percent', (250, 255, 255), (180, 220, 220)),
-                ('critical', '치명', self.conqueror_critical, 10, 1, 'percent', (255, 245, 245), (220, 170, 170)),
-                ('greed', '인색', self.conqueror_greed, 10, 1, 'percent', (255, 255, 245), (220, 220, 170)),
-                ('penetration', '불굴', self.conqueror_penetration, 10, 1, 'percent', (245, 245, 255), (170, 170, 220)),
-                ('resistance', '저항', self.conqueror_resistance, 10, 0.5, 'percent', (250, 245, 255), (200, 170, 220))
-            ]
+            # 이전 탭의 버튼 rect 모두 제거 (탭 변경 시 겹침 방지)
+            all_stat_ids = ['hp', 'mp', 'strength', 'thievery', 'experience', 'regeneration', 
+                           'luck', 'credit', 'critical', 'greed', 'penetration', 'resistance', 'defense', 'evasion']
+            for stat_id in all_stat_ids:
+                if hasattr(self, f'conqueror_{stat_id}_button_rect'):
+                    delattr(self, f'conqueror_{stat_id}_button_rect')
             
             for stat_id, stat_name, stat_val, max_points, multiplier, display_format, bg, border in stats:
+                # 사용 가능 여부 판단
+                can_upgrade = self.available_conqueror_points > 0 and stat_val < max_points
+                
+                # 스킬 카드 - 사용 가능/불가능 상태에 따라 배경색 변경
                 card = pygame.Rect(10, y_offset, content_area.width - 20, 55)
-                pygame.draw.rect(content_surface, bg, card, border_radius=8)
-                pygame.draw.rect(content_surface, border, card, 2, border_radius=8)
+                if can_upgrade:
+                    # 사용 가능 - 밝은 배경
+                    pygame.draw.rect(content_surface, (40, 50, 65), card, border_radius=5)
+                    pygame.draw.rect(content_surface, (100, 140, 200), card, 2, border_radius=5)
+                else:
+                    # 사용 불가 - 어두운 배경
+                    pygame.draw.rect(content_surface, (25, 30, 40), card, border_radius=5)
+                    pygame.draw.rect(content_surface, (60, 70, 85), card, 1, border_radius=5)
                 
-                label = font_small.render(stat_name, True, (60, 60, 80))
-                content_surface.blit(label, (20, y_offset + 12))
+                # 아이콘 영역
+                icon_size = 36
+                icon_x = card.left + 10 + icon_size // 2  # 박스 왼쪽에서 10px 여백
+                icon_y = y_offset + 27
                 
-                # 값 표시 형식에 따른 값 표시
+                # 아이콘 파일명 매핑
+                icon_files = {
+                    'hp': 'PetBattle_Health.PNG',
+                    'mp': 'Spell_Arcane_ManaTap.PNG',
+                    'regeneration': 'Ability_Racial_Regeneratin.PNG',
+                    'luck': 'INV_Misc_LuckyMoneyEnvelope.PNG',
+                    'strength': 'Ability_Warrior_StrengthOfArms.PNG',
+                    'critical': 'Ability_CriticalStrike.PNG',
+                    'penetration': 'Spell_Holy_Power.PNG',
+                    'resistance': 'Ability_TitanKeeper_ResidualCorruption.PNG',
+                    'defense': 'Paladin_Protection.PNG',
+                    'evasion': 'PetBattle_Speed.PNG',
+                    'thievery': 'inv_misc_coinbag_special.PNG',
+                    'experience': 'Achievement_GarrisonFollower_LevelUp.PNG',
+                    'credit': 'INV_Misc_Coin_02.PNG',
+                    'greed': 'Ability_Fixated_State_Green.PNG'
+                }
+                
+                # 아이콘 이미지 로드 및 표시
+                icon_loaded = False
+                if stat_id in icon_files:
+                    try:
+                        icon_path = get_resource_path(f'images/icon/{icon_files[stat_id]}')
+                        icon_img = pygame.image.load(icon_path).convert_alpha()
+                        icon_img = pygame.transform.scale(icon_img, (icon_size, icon_size))
+                        
+                        # 사용 불가능할 때는 어둡게 처리
+                        if not can_upgrade:
+                            dark_surface = pygame.Surface((icon_size, icon_size), pygame.SRCALPHA)
+                            dark_surface.fill((0, 0, 0, 150))
+                            icon_img.blit(dark_surface, (0, 0))
+                        
+                        icon_rect = icon_img.get_rect(center=(icon_x, icon_y))
+                        content_surface.blit(icon_img, icon_rect)
+                        icon_loaded = True
+                    except Exception as e:
+                        print(f"아이콘 로드 실패 ({stat_id}): {e}")
+                
+                # 아이콘 로드 실패 시 기본 원형 배경
+                if not icon_loaded:
+                    icon_color = (80, 100, 140) if can_upgrade else (50, 60, 75)
+                    border_color = (120, 160, 220) if can_upgrade else (80, 90, 110)
+                    pygame.draw.circle(content_surface, icon_color, (icon_x, icon_y), 18)
+                    pygame.draw.circle(content_surface, border_color, (icon_x, icon_y), 18, 2)
+                
+                # 스킬 이름
+                text_x = icon_x + icon_size // 2 + 15  # 아이콘 우측 끝에서 15px 여백
+                name_color = (230, 230, 250) if can_upgrade else (150, 160, 180)
+                label = font_text.render(stat_name, True, name_color)
+                content_surface.blit(label, (text_x, y_offset + 10))
+                
+                # 효과 표시 (k/m/b 형식 적용)
+                effect_color = (180, 200, 230) if can_upgrade else (120, 130, 150)
+                effect_value = stat_val * multiplier
                 if display_format == 'percent':
-                    value = font_text.render(f'{stat_val} / {max_points} (+{stat_val * multiplier}%)', True, (40, 40, 60))
+                    effect = font_small.render(f'+{effect_value:.1f}%', True, effect_color)
                 else:
-                    value = font_text.render(f'{stat_val} / {max_points} (+{stat_val * multiplier})', True, (40, 40, 60))
-                content_surface.blit(value, (20, y_offset + 30))
+                    # k/m/b 형식 적용
+                    if effect_value >= 1_000_000_000:
+                        effect_text = f'+{effect_value / 1_000_000_000:.1f}b'
+                    elif effect_value >= 1_000_000:
+                        effect_text = f'+{effect_value / 1_000_000:.1f}m'
+                    elif effect_value >= 1_000:
+                        effect_text = f'+{effect_value / 1_000:.1f}k'
+                    else:
+                        effect_text = f'+{effect_value:.1f}'
+                    effect = font_small.render(effect_text, True, effect_color)
+                content_surface.blit(effect, (text_x, y_offset + 32))
                 
-                # + 버튼
-                btn_x = content_area.width - 75
-                btn_y = y_offset + 10
-                btn = pygame.Rect(btn_x, btn_y, 55, 35)
-                active = self.available_conqueror_points > 0 and stat_val < max_points
+                # 레벨 표시 (오른쪽)
+                level_color = (200, 220, 250) if can_upgrade else (140, 150, 170)
+                level_text = font_small.render(f'{stat_val}/{max_points}', True, level_color)
+                level_x = content_area.width - level_text.get_width() - 20
+                content_surface.blit(level_text, (level_x, y_offset + 20))
+                
+                # 클릭 영역
                 btn_rect = pygame.Rect(
-                    popup_x + btn_x + BUTTON_MARGIN,
-                    popup_y + TITLE_HEIGHT + 10 + y_offset - self.popup_scroll_offset,
-                    55, 35
+                    popup_x + 10 + BUTTON_MARGIN,
+                    popup_y + TITLE_HEIGHT + y_offset - self.popup_scroll_offset,
+                    content_area.width - 20, 55
                 )
-                hovered = btn_rect.collidepoint(mouse_pos)
-                
-                if active:
-                    pygame.draw.rect(content_surface, (90, 100, 120) if hovered else (70, 80, 110), btn, border_radius=6)
-                    plus = font_text.render('+', True, (255, 255, 255))
-                else:
-                    pygame.draw.rect(content_surface, (230, 230, 235), btn, border_radius=6)
-                    plus = font_text.render('+', True, (180, 180, 190))
-                content_surface.blit(plus, plus.get_rect(center=btn.center))
                 setattr(self, f'conqueror_{stat_id}_button_rect', btn_rect)
                 y_offset += 65
             
-            # 허수아비 관련
-            if self.scarecrow_level < 100:
-                info = pygame.Rect(10, y_offset, content_area.width - 20, 45)
-                pygame.draw.rect(content_surface, (240, 245, 255), info, border_radius=8)
-                pygame.draw.rect(content_surface, (180, 190, 220), info, 2, border_radius=8)
-                txt = font_small.render('���� 100���� 10�������� ����Ʈ 1 ȹ��', True, (80, 100, 130))
-                content_surface.blit(txt, (20, y_offset + 15))
-                y_offset += 55
+            # 하단 정보 영역
+            y_offset = max(y_offset, content_area.height - 100)
+            
+            # 총 포인트 표시
+            total_points_used = (self.total_conqueror_points_earned - self.available_conqueror_points)
+            total_info = pygame.Rect(10, y_offset, content_area.width - 20, 45)
+            pygame.draw.rect(content_surface, (35, 40, 55), total_info, border_radius=8)
+            pygame.draw.rect(content_surface, (100, 120, 150), total_info, 2, border_radius=8)
+            
+            total_text = font_text.render(f'총 {self.conqueror_tab} 포인트: {total_points_used}', True, (200, 210, 230))
+            content_surface.blit(total_text, (20, y_offset + 13))
+            y_offset += 55
+            
+            # 초기화 버튼
+            reset_btn = pygame.Rect(10, y_offset, content_area.width - 20, 40)
+            reset_btn_abs = pygame.Rect(
+                popup_x + 10 + BUTTON_MARGIN,
+                popup_y + TITLE_HEIGHT + y_offset - self.popup_scroll_offset,
+                content_area.width - 20, 40
+            )
+            self.conqueror_reset_button_rect = reset_btn_abs
+            reset_hovered = reset_btn_abs.collidepoint(mouse_pos)
+            
+            pygame.draw.rect(content_surface, (70, 40, 40) if reset_hovered else (50, 30, 30), reset_btn, border_radius=8)
+            pygame.draw.rect(content_surface, (150, 80, 80), reset_btn, 2, border_radius=8)
+            reset_text = font_text.render('초기화', True, (255, 200, 200))
+            reset_text_rect = reset_text.get_rect(center=reset_btn.center)
+            content_surface.blit(reset_text, reset_text_rect)
+            y_offset += 50
             
             # 스크롤 영역
             self.popup_max_scroll = max(0, y_offset - content_area.height)
@@ -8129,7 +9340,7 @@ class GameScreen:
                 {
                     'id': 'sewer',
                     'name': '하수구',
-                    'icon': '??',
+                    'icon': 'Achievement_Dungeon_PlagueFall.PNG',
                     'level_req': 100,
                     'description': '하수구 던전입니다.',
                     'drops': ['철광석 (1~3개)', '녹슨 열쇠'],
@@ -8138,7 +9349,7 @@ class GameScreen:
                 {
                     'id': 'forest',
                     'name': '숲속의 길',
-                    'icon': '??',
+                    'icon': 'Ability_Druid_Flourish.PNG',
                     'level_req': 250,
                     'description': '숲속의 길 던전입니다.',
                     'drops': ['철괴 (1~2개)', '나무 조각'],
@@ -8147,7 +9358,7 @@ class GameScreen:
                 {
                     'id': 'cave',
                     'name': '동굴 깊숙한 곳',
-                    'icon': '??',
+                    'icon': 'ability_deathwing_cataclysm.PNG',
                     'level_req': 500,
                     'description': '동굴 깊숙한 곳 던전입니다.',
                     'drops': ['마정석 (5~10개)', '광물 조각'],
@@ -8207,7 +9418,7 @@ class GameScreen:
                 
                 drop_y = card_rect.y + 100
                 for j, drop in enumerate(dungeon['drops']):
-                    drop_text = font_small.render(f"? {drop}", True, (200, 200, 200))
+                    drop_text = font_small.render(f"{drop}", True, (200, 200, 200))
                     screen.blit(drop_text, (card_rect.x + 220 + j * 180, drop_y))
                 
                 # 던전 입장 버튼    
@@ -8547,7 +9758,7 @@ class GameScreen:
         
         elif self.active_popup == 'inventory':
             # 인벤토리 팝업 - 아이템 목록
-            font_tiny = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+            font_tiny = self.korean_font_small
             
             popup_width = 1000
             popup_height = 750
@@ -8684,13 +9895,16 @@ class GameScreen:
             
             for row in range(max_rows):
                 for col in range(slots_per_row):
+                    slot_x = grid_start_x + col * (slot_size + slot_spacing)
+                    slot_y = grid_start_y + row * (slot_size + slot_spacing)
+                    slot_rect = pygame.Rect(slot_x, slot_y, slot_size, slot_size)
+                    
                     if item_index >= len(filtered_items):
                         # 빈 슬롯 표시
-                        slot_x = grid_start_x + col * (slot_size + slot_spacing)
-                        slot_y = grid_start_y + row * (slot_size + slot_spacing)
-                        slot_rect = pygame.Rect(slot_x, slot_y, slot_size, slot_size)
                         pygame.draw.rect(screen, (28, 30, 36), slot_rect, border_radius=6)
                         pygame.draw.rect(screen, (45, 48, 55), slot_rect, 1, border_radius=6)
+                        # 빈 슬롯도 렉트에 추가 (None으로 표시)
+                        self.inventory_slot_rects.append((None, slot_rect))
                         continue
                     
                     item_id, item_data = filtered_items[item_index]
@@ -8723,7 +9937,7 @@ class GameScreen:
                         icon_x, 
                         icon_y, 
                         size=(icon_size, icon_size),
-                        fallback_text='??'
+                        fallback_text='아이콘표시'
                     )
                     
                     # 아이템 개수 표시 (아이템이 2개 이상일 때)
@@ -8858,8 +10072,8 @@ class GameScreen:
             overlay.fill((0, 0, 0, 180))
             screen.blit(overlay, (0, 0))
             
-            popup_width = 800
-            popup_height = 600
+            popup_width = 1000
+            popup_height = 750
             popup_x = (self.width - popup_width) // 2
             popup_y = (self.height - popup_height) // 2
             
@@ -8869,33 +10083,33 @@ class GameScreen:
             pygame.draw.rect(screen, (30, 30, 45), popup_rect, border_radius=10)
             pygame.draw.rect(screen, (100, 255, 100), popup_rect, 3, border_radius=10)
             
-            font_title_skill = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 28)
-            font_skill_text = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
-            font_skill_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+            font_title_skill = self.korean_font_xl
+            font_skill_text = self.korean_font
+            font_skill_small = self.korean_font_small
             
             # 스킬
             title = font_title_skill.render('스킬 상점', True, (255, 215, 0))
             screen.blit(title, (popup_x + 20, popup_y + 15))
             
-            # 수동 스킬 표시 (왼쪽 상단)
+            # 패시브 스킬 표시 (왼쪽 상단)
             y_offset = popup_y + 60
             passive_skills = self.skill_system.get_passive_skills()
-            passive_title = font_skill_text.render(f'수동 스킬 ({len(passive_skills)}개) - 직접 효과', True, (150, 255, 150))
+            passive_title = font_skill_text.render(f'패시브 스킬 ({len(passive_skills)}개) - 직접 효과', True, (150, 255, 150))
             screen.blit(passive_title, (popup_x + 30, y_offset))
             y_offset += 30
             
-            # 수동 스킬 목록 표시 (최대 6개)
+            # 패시브 스킬 목록 표시 (최대 6개)
             if passive_skills:
                 passive_x = popup_x + 40
                 for skill in passive_skills[:6]:  # 최대 6개까지 표시
-                    skill_name_text = font_skill_small.render(f"? {skill['name']}", True, (180, 220, 180))
+                    skill_name_text = font_skill_small.render(f"{skill['name']}", True, (180, 220, 180))
                     screen.blit(skill_name_text, (passive_x, y_offset))
                     passive_x += 120
                     if passive_x > popup_x + popup_width - 150:
                         break
                 y_offset += 25
             else:
-                no_passive = font_skill_small.render('수동 스킬이 없습니다', True, (120, 120, 140))
+                no_passive = font_skill_small.render('패시브 스킬이 없습니다', True, (120, 120, 140))
                 screen.blit(no_passive, (popup_x + 40, y_offset))
                 y_offset += 25
             
@@ -8942,6 +10156,29 @@ class GameScreen:
                             icon_rect = icon_text.get_rect(center=slot_rect.center)
                             screen.blit(icon_text, icon_rect)
                         
+                        # 쿨타임 표시
+                        cooldown_remaining = self.skill_engine.get_cooldown_remaining(skill['id'])
+                        if cooldown_remaining > 0:
+                            # 반투명 검은색 오버레이
+                            cooldown_surf = pygame.Surface((slot_size - 8, slot_size - 8))
+                            cooldown_surf.set_alpha(180)
+                            cooldown_surf.fill((0, 0, 0))
+                            screen.blit(cooldown_surf, (slot_x + 4, slot_y + 4))
+                            
+                            # 쿨타임 텍스트 (큰 폰트)
+                            cooldown_text = font_skill_text.render(f'{cooldown_remaining:.1f}', True, (255, 100, 100))
+                            cooldown_rect = cooldown_text.get_rect(center=(slot_x + slot_size // 2, slot_y + slot_size // 2))
+                            screen.blit(cooldown_text, cooldown_rect)
+                            
+                            # 쿨타임 진행 바 (상단)
+                            skill_cooldown = skill.get('cooldown', 0)
+                            if skill_cooldown > 0:
+                                cooldown_progress = 1 - (cooldown_remaining / skill_cooldown)
+                                bar_width = int((slot_size - 8) * cooldown_progress)
+                                if bar_width > 0:
+                                    pygame.draw.rect(screen, (100, 255, 100), 
+                                                   (slot_x + 4, slot_y + 4, bar_width, 4))
+                        
                         # 스킬 유형 표시 (활성/수동)
                         skill_type = skill.get('type', 'passive')
                         type_color = (100, 200, 255) if skill_type == 'active' else (150, 255, 150)
@@ -8960,9 +10197,9 @@ class GameScreen:
                         empty_rect = empty_text.get_rect(center=slot_rect.center)
                         screen.blit(empty_text, empty_rect)
                     
-                    # 슬롯 번호
-                    num_text = font_skill_small.render(str(i + 1), True, (180, 180, 200))
-                    screen.blit(num_text, (slot_x + 4, slot_y + 4))
+                    # F키 표시
+                    key_text = font_skill_small.render(f'F{i + 1}', True, (255, 255, 100))
+                    screen.blit(key_text, (slot_x + 4, slot_y + 4))
             
             y_offset += 220
             
@@ -9078,14 +10315,35 @@ class GameScreen:
                     icon_text = font_skill_text.render(self.dragging_skill['name'][0], True, (255, 215, 0))
                     icon_rect = icon_text.get_rect(center=(drag_x + drag_size // 2, drag_y + drag_size // 2))
                     screen.blit(icon_text, icon_rect)
+        
+        # 인벤토리 팝업에서 드래그 중인 아이템 표시 (마우스 커서 따라다님)
+        if self.dragging_item is not None and self.dragging_item in self.inventory:
+            mouse_pos = pygame.mouse.get_pos()
+            drag_size = 70
+            drag_x = mouse_pos[0] - drag_size // 2
+            drag_y = mouse_pos[1] - drag_size // 2
             
-            # 닫기 버튼
-            close_button = pygame.Rect(popup_x + popup_width // 2 - 60, popup_y + popup_height - 60, 120, 40)
-            pygame.draw.rect(screen, (60, 70, 90), close_button, border_radius=8)
-            pygame.draw.rect(screen, (120, 130, 160), close_button, 2, border_radius=8)
-            close_text = font_skill_text.render('닫기 (ESC)', True, (220, 220, 240))
-            close_rect = close_text.get_rect(center=close_button.center)
-            screen.blit(close_text, close_rect)
+            # 드래그 중인 아이템 배경
+            drag_surface = pygame.Surface((drag_size, drag_size), pygame.SRCALPHA)
+            pygame.draw.rect(drag_surface, (80, 100, 120, 200), (0, 0, drag_size, drag_size), border_radius=8)
+            pygame.draw.rect(drag_surface, (150, 180, 220, 255), (0, 0, drag_size, drag_size), 3, border_radius=8)
+            screen.blit(drag_surface, (drag_x, drag_y))
+            
+            # 드래그 중인 아이템 아이콘
+            item_data = self.inventory[self.dragging_item]
+            icon_size = drag_size - 10
+            icon_text = self.korean_font_small.render('아이콘', True, (200, 200, 200))
+            icon_rect = icon_text.get_rect(center=(drag_x + drag_size // 2, drag_y + drag_size // 2))
+            screen.blit(icon_text, icon_rect)
+            
+            # 아이템 개수 표시
+            font_count = self.korean_font_small
+            count_text = font_count.render(f"{item_data['count']}", True, (255, 255, 255))
+            count_shadow = font_count.render(f"{item_data['count']}", True, (0, 0, 0))
+            count_x = drag_x + drag_size - count_text.get_width() - 5
+            count_y = drag_y + drag_size - count_text.get_height() - 5
+            screen.blit(count_shadow, (count_x + 1, count_y + 1))
+            screen.blit(count_text, (count_x, count_y))
         
         elif self.active_popup == 'mercenary':
             # 용병 팝업
@@ -9100,8 +10358,8 @@ class GameScreen:
             pygame.draw.rect(screen, (255, 200, 100), popup_rect, 3, border_radius=12)
             
             # 폰트 설정
-            font_small_12 = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 12)
-            font_small_13 = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 13)
+            font_small_12 = self.korean_font_tiny
+            font_small_13 = self.korean_font_small
             
             # 제목
             title = font_title.render('용병 목록', True, (255, 200, 100))
@@ -9134,10 +10392,11 @@ class GameScreen:
                     screen.blit(name_text, (popup_x + 40, y_offset + 8))
                     
                     # 능력치 (힘 도둑 경험 치명타 관통)
+                    resilience = merc['stats'].get('resilience', 0)
                     stats_text = font_small_12.render(
                         f"근력:{merc['stats']['strength']} 도벽:{merc['stats']['thievery']} "
                         f"경험:{merc['stats']['experience']} 치명타:{merc['stats']['critical']}% "
-                        f"불굴:{merc['stats']['resilience']}%",
+                        f"불굴:{resilience}%",
                         True, (180, 180, 180)
                     )
                     screen.blit(stats_text, (popup_x + 40, y_offset + 32))
@@ -9280,7 +10539,7 @@ class GameScreen:
                 screen.blit(title, title_rect)
                 
                 # 등급
-                grade_text = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 48).render(
+                grade_text = self.korean_font_xxl.render(
                     f"{merc['grade']}급",
                     True, grade_info['color']
                 )
@@ -9335,7 +10594,7 @@ class GameScreen:
                 grade_info = grades_data[merc['grade']]
                 
                 popup_width = 600
-                popup_height = 500
+                popup_height = 620
                 popup_x = (self.width - popup_width) // 2
                 popup_y = (self.height - popup_height) // 2
                 
@@ -9353,11 +10612,30 @@ class GameScreen:
                 title = font_title.render('용병 교체', True, (255, 200, 100))
                 screen.blit(title, (popup_x + 25, popup_y + 20))
                 
+                # 새로 뽑은 용병 정보
+                new_merc_box = pygame.Rect(popup_x + 30, popup_y + 70, popup_width - 60, 100)
+                pygame.draw.rect(screen, (50, 60, 80), new_merc_box, border_radius=8)
+                pygame.draw.rect(screen, grade_info['color'], new_merc_box, 3, border_radius=8)
+                
+                # 새 용병 정보
+                new_label = font_small.render('새로 뽑은 용병:', True, (150, 150, 150))
+                screen.blit(new_label, (popup_x + 45, popup_y + 78))
+                
+                new_name = font_text.render(f"{merc['name']} [{merc['grade']}급]", True, grade_info['color'])
+                screen.blit(new_name, (popup_x + 45, popup_y + 100))
+                
+                new_stats = font_small.render(
+                    f"근력:{merc['stats']['strength']} 치명:{merc['stats']['critical']}% "
+                    f"불굴:{merc['stats']['penetration']}%",
+                    True, (200, 200, 200)
+                )
+                screen.blit(new_stats, (popup_x + 45, popup_y + 130))
+                
                 # 안내 문구
                 msg_text = font_text.render('교체할 용병을 선택해주세요:', True, (200, 200, 200))
-                screen.blit(msg_text, (popup_x + 25, popup_y + 70))
+                screen.blit(msg_text, (popup_x + 25, popup_y + 190))
                 
-                y_offset = popup_y + 110
+                y_offset = popup_y + 230
                 
                 # 기존 용병 목록
                 if not hasattr(self, 'mercenary_replace_rects'):
@@ -9422,12 +10700,12 @@ class GameScreen:
             pygame.draw.rect(screen, (20, 10, 30), popup_rect)
             pygame.draw.rect(screen, (150, 50, 200), popup_rect, 3, border_radius=10)
             
-            font_title = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 24)
-            font_text = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
-            font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+            font_title = self.korean_font_large
+            font_text = self.korean_font
+            font_small = self.korean_font_small
             
             # 제목
-            title = font_title.render('??? 암상인 상점 ???', True, (150, 50, 200))
+            title = font_title.render('암상인', True, (150, 50, 200))
             screen.blit(title, (popup_x + 20, popup_y + 15))
             
             # 남은 시간 표시
@@ -9517,7 +10795,7 @@ class GameScreen:
                             screen.blit(icon_img, (item_rect.x + 10, item_rect.y + 8))
                     
                     # 아이템 이름 및 등급 표시 (임시)
-                    item_name = item.get('item_name', '???')
+                    item_name = item.get('item_name', '아이템명')
                     grade = item.get('item_grade') or ''
                     grade = grade.upper() if grade else ''
                     name_display = f"{item_name} [{grade}]" if grade else item_name
@@ -9528,7 +10806,7 @@ class GameScreen:
                     # 설명 (임시)
                     desc = item.get('description') or ''
                     desc = desc[:30] + '...' if len(desc) > 30 else desc
-                    desc_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 12)
+                    desc_small = self.korean_font_tiny
                     desc_text = desc_small.render(desc, True, (180, 180, 180))
                     screen.blit(desc_text, (name_x, item_rect.y + 28))
                     
@@ -9567,15 +10845,15 @@ class GameScreen:
             pygame.draw.rect(screen, (100, 255, 100), popup_rect, 3, border_radius=15)
             
             # 폰트 크기 정의
-            font_title_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 24)
-            font_text_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
-            font_tiny = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 12)
+            font_title_small = self.korean_font_large
+            font_text_small = self.korean_font_small
+            font_tiny = self.korean_font_tiny
             
             title = font_title_small.render('상점', True, (100, 255, 100))
             screen.blit(title, (popup_x + 20, popup_y + 15))
             
             # 다이아몬드 표시
-            diamond_text = font_text_small.render(f'소지 다이아: {self.diamond}', True, (100, 200, 255))
+            diamond_text = font_text_small.render(f'소지 다이아: {self.format_number(self.diamond)}', True, (100, 200, 255))
             screen.blit(diamond_text, (popup_x + popup_width - 120, popup_y + 20))
             
             # 탭 영역
@@ -9621,80 +10899,173 @@ class GameScreen:
             scroll_area_height = popup_height - (content_y - popup_y) - 20
             scroll_area_rect = pygame.Rect(popup_x + 20, scroll_area_y, popup_width - 40, scroll_area_height)
             
+            # 스크롤 영역 클리핑 설정 (콘텐츠가 탭 영역을 가리지 않도록)
+            screen.set_clip(scroll_area_rect)
+            
             if self.shop_category == 'skill':
-                # 정보 텍스트
-                info_text = font_tiny.render('스킬을 선택하면 상세 정보를 볼 수 있습니다', True, (255, 100, 100))
-                screen.blit(info_text, (popup_x + 20, content_y))
-                
-                # 스킬 목록 표시
+                # 스킬 목록 표시 (카드 그리드 형태)
                 skills = self.get_skill_list()
-                start_y = content_y + 25
+                
+                # 그리드 설정
+                cards_per_row = 3
+                card_width = 280
+                card_height = 210
+                card_spacing_x = 15
+                card_spacing_y = 15
+                start_x = popup_x + 30
+                start_y = content_y + 10
                 
                 # 전체 콘텐츠 높이 계산
-                total_content_height = len(skills) * 85
-                visible_height = scroll_area_height - 25
+                rows = (len(skills) + cards_per_row - 1) // cards_per_row
+                total_content_height = rows * (card_height + card_spacing_y)
+                visible_height = scroll_area_height
                 self.shop_max_scroll = max(0, total_content_height - visible_height)
                 
                 self.shop_skill_rects = {}  # 스킬 버튼 영역 저장
                 
                 for i, skill in enumerate(skills):
-                    y_pos = start_y + i * 85 - self.shop_scroll_offset
+                    row = i // cards_per_row
+                    col = i % cards_per_row
+                    
+                    card_x = start_x + col * (card_width + card_spacing_x)
+                    card_y = start_y + row * (card_height + card_spacing_y) - self.shop_scroll_offset
                     
                     # 화면에 보이는지 확인
-                    if y_pos + 75 < scroll_area_y or y_pos > scroll_area_y + scroll_area_height:
+                    if card_y + card_height < scroll_area_y or card_y > scroll_area_y + scroll_area_height:
                         continue
                     
-                    # 스킬 박스
-                    skill_box = pygame.Rect(popup_x + 20, y_pos, popup_width - 40, 75)
-                    pygame.draw.rect(screen, (45, 45, 60), skill_box, border_radius=8)
-                    pygame.draw.rect(screen, (80, 80, 100), skill_box, 2, border_radius=8)
+                    # 카드 배경 (그라디언트)
+                    card_rect = pygame.Rect(card_x, card_y, card_width, card_height)
                     
-                    # 스킬 아이콘 (이미지 또는 텍스트)
+                    # 등급별 색상 (에픽 = 보라색)
+                    rarity_colors = {
+                        'epic': (150, 50, 200),
+                        'rare': (50, 150, 255),
+                        'uncommon': (50, 255, 50),
+                        'common': (180, 180, 180)
+                    }
+                    border_color = rarity_colors.get(skill.get('rarity', 'epic'), (150, 50, 200))
+                    
+                    # 카드 그라디언트 배경
+                    self.draw_gradient_rect(screen, card_rect, (45, 35, 55), (30, 25, 40), border_radius=10)
+                    pygame.draw.rect(screen, border_color, card_rect, 3, border_radius=10)
+                    
+                    # 스킬 아이콘 영역
+                    icon_size = 80
+                    icon_x = card_x + (card_width - icon_size) // 2
+                    icon_y = card_y + 15
+                    
                     skill_id = skill['id']
-                    skill_icon = self.load_skill_icon(skill_id)  # 아이콘 로드
+                    skill_icon = self.load_skill_icon(skill_id)
                     if skill_icon:
-                        # 이미지 크기 조정 (48x48 크기 확인)
-                        icon_img = pygame.transform.scale(skill_icon, (48, 48))
-                        screen.blit(icon_img, (popup_x + 30, y_pos + 13))
-                        name_x = popup_x + 85
+                        icon_img = pygame.transform.scale(skill_icon, (icon_size, icon_size))
+                        screen.blit(icon_img, (icon_x, icon_y))
                     else:
-                        # 텍스트 아이콘 표시
-                        icon_text = font_title_small.render(skill.get('icon', '??'), True, (255, 255, 255))
-                        screen.blit(icon_text, (popup_x + 35, y_pos + 20))
-                        name_x = popup_x + 80
+                        # 아이콘 배경
+                        icon_rect = pygame.Rect(icon_x, icon_y, icon_size, icon_size)
+                        pygame.draw.rect(screen, (60, 50, 70), icon_rect, border_radius=8)
+                        pygame.draw.rect(screen, border_color, icon_rect, 2, border_radius=8)
                     
-                    # 스킬 이름
-                    name_text = font_text_small.render(skill['name'], True, (255, 255, 100))
-                    screen.blit(name_text, (name_x, y_pos + 8))
+                    # 스킬 타입 표시
+                    skill_type = skill.get('type', 'passive')
+                    type_prefix = '[패시브]' if skill_type == 'passive' else '[액티브]'
+                    type_color = (150, 255, 150) if skill_type == 'passive' else (100, 200, 255)
                     
-                    # 스킬 설명 (줄바꿈 처리)
+                    # 스킬 이름 (타입 포함)
+                    name_with_type = f"{type_prefix} {skill['name']}"
+                    name_text = font_text_small.render(name_with_type, True, (255, 255, 150))
+                    name_rect = name_text.get_rect(center=(card_x + card_width // 2, card_y + 105))
+                    screen.blit(name_text, name_rect)
+                    
+                    # 스킬 설명 (간략하게, 짧게)
                     desc_lines = skill['description'].split('\n')
-                    for j, line in enumerate(desc_lines):
-                        desc_text = font_tiny.render(line, True, (200, 200, 200))
-                        screen.blit(desc_text, (name_x, y_pos + 28 + j * 15))
+                    desc_text = font_tiny.render(desc_lines[0][:30], True, (200, 200, 200))
+                    desc_rect = desc_text.get_rect(center=(card_x + card_width // 2, card_y + 125))
+                    screen.blit(desc_text, desc_rect)
                     
-                    # 가격 텍스트 및 구매 버튼
-                    price_text = font_text_small.render(f'다이아 : {skill["price"]}', True, (100, 200, 255))
-                    screen.blit(price_text, (popup_x + popup_width - 180, y_pos + 15))
+                    # 가격 표시 (스킬 설명 아래) - 중앙 배치 (항상 골드+다이아 모두 표시)
+                    price_y = card_y + 150
+                    diamond_price = skill.get('shop_diamond_price', skill.get('price', 0))
+                    gold_price = skill.get('shop_gold_price', 0)
+                    
+                    # 임시 Surface에 전체 가격 정보 렌더링
+                    price_surface = pygame.Surface((card_width, 30), pygame.SRCALPHA)
+                    
+                    current_x = 0
+                    
+                    # 골드 표시
+                    if self.gold_icon_img:
+                        price_surface.blit(self.gold_icon_img, (current_x, 3))
+                        gold_text = font_text_small.render(f'{gold_price}', True, (255, 215, 0))
+                        price_surface.blit(gold_text, (current_x + 25, 5))
+                        current_x += 25 + gold_text.get_width() + 15
+                    else:
+                        gold_text = font_text_small.render(f'{gold_price}G', True, (255, 215, 0))
+                        price_surface.blit(gold_text, (current_x, 5))
+                        current_x += gold_text.get_width() + 15
+                    
+                    # 다이아 표시
+                    if self.diamond_icon_img:
+                        price_surface.blit(self.diamond_icon_img, (current_x, 3))
+                        diamond_text = font_text_small.render(f'{diamond_price}', True, (100, 200, 255))
+                        price_surface.blit(diamond_text, (current_x + 25, 5))
+                        total_width = current_x + 25 + diamond_text.get_width()
+                    else:
+                        diamond_icon = font_text_small.render('◆', True, (100, 200, 255))
+                        price_surface.blit(diamond_icon, (current_x, 5))
+                        diamond_text = font_text_small.render(f'{diamond_price}', True, (100, 200, 255))
+                        price_surface.blit(diamond_text, (current_x + 18, 5))
+                        total_width = current_x + 18 + diamond_text.get_width()
+                    
+                    # 중앙 배치
+                    price_x = card_x + (card_width - total_width) // 2
+                    screen.blit(price_surface, (price_x, price_y - 5), (0, 0, total_width, 30))
                     
                     # 구매 버튼
-                    buy_button = pygame.Rect(popup_x + popup_width - 110, y_pos + 18, 70, 35)
-                    if self.diamond >= skill['price']:
-                        button_color = (50, 150, 50)
-                        pygame.draw.rect(screen, button_color, buy_button, border_radius=5)
-                        pygame.draw.rect(screen, (100, 255, 100), buy_button, 2, border_radius=5)
-                        buy_text = font_tiny.render('구매', True, (255, 255, 255))
+                    buy_button = pygame.Rect(card_x + 10, card_y + card_height - 35, card_width - 20, 28)
+                    
+                    # 이미 구매한 스킬인지 확인
+                    already_owned = self.has_skill(skill_id)
+                    
+                    if already_owned:
+                        # 이미 보유 중인 스킬
+                        self.draw_gradient_rect(screen, buy_button, (80, 80, 120), (60, 60, 90), border_radius=5)
+                        pygame.draw.rect(screen, (120, 120, 180), buy_button, 2, border_radius=5)
+                        buy_text = font_text_small.render('구매완료', True, (200, 200, 255))
+                        text_rect = buy_text.get_rect(center=buy_button.center)
+                        screen.blit(buy_text, text_rect)
+                        # 구매 완료된 스킬은 클릭 영역에 저장하지 않음
                     else:
-                        button_color = (80, 80, 80)
-                        pygame.draw.rect(screen, button_color, buy_button, border_radius=5)
-                        pygame.draw.rect(screen, (120, 120, 120), buy_button, 2, border_radius=5)
-                        buy_text = font_tiny.render('구매불가', True, (150, 150, 150))
-                    
-                    screen.blit(buy_text, (buy_button.centerx - buy_text.get_width() // 2, 
-                                          buy_button.centery - buy_text.get_height() // 2))
-                    
-                    # 구매 버튼 영역 저장
-                    self.shop_skill_rects[skill['id']] = buy_button
+                        # 가격 타입 확인
+                        price_type = skill.get('shop_price_type', 'diamond')
+                        can_afford = False
+                        
+                        if price_type == 'gold':
+                            can_afford = self.gold >= gold_price
+                        elif price_type == 'diamond':
+                            can_afford = self.diamond >= diamond_price
+                        elif price_type == 'both':
+                            can_afford = self.gold >= gold_price and self.diamond >= diamond_price
+                        
+                        if can_afford:
+                            self.draw_gradient_rect(screen, buy_button, (60, 120, 60), (40, 90, 40), border_radius=5)
+                            pygame.draw.rect(screen, (100, 255, 100), buy_button, 2, border_radius=5)
+                            buy_text = font_text_small.render('구매', True, (255, 255, 255))
+                        else:
+                            self.draw_gradient_rect(screen, buy_button, (60, 60, 60), (40, 40, 40), border_radius=5)
+                            pygame.draw.rect(screen, (100, 100, 100), buy_button, 2, border_radius=5)
+                            if price_type == 'gold':
+                                buy_text = font_text_small.render('골드 부족', True, (150, 150, 150))
+                            elif price_type == 'both':
+                                buy_text = font_text_small.render('자금 부족', True, (150, 150, 150))
+                            else:
+                                buy_text = font_text_small.render('다이아 부족', True, (150, 150, 150))
+                        
+                        text_rect = buy_text.get_rect(center=buy_button.center)
+                        screen.blit(buy_text, text_rect)
+                        
+                        # 구매 버튼 영역 저장 (구매 가능한 경우에만)
+                        self.shop_skill_rects[skill['id']] = buy_button
             
             elif self.shop_category == 'title':
                 # 칭호 상태 (DB에서 불러오기)
@@ -9713,8 +11084,8 @@ class GameScreen:
                 screen.blit(preview_text, (popup_x + 20, content_y + 80))
             
             elif self.shop_category == 'potion':
-                # 유물 상태 (DB에서 불러오기)
-                info_text = font_tiny.render('최대 보유 수는 99개 입니다, 단축키: 1번 / 단축키: 2번', True, (255, 200, 100))
+                # 안내 텍스트
+                info_text = font_tiny.render('최대 보유 수는 999개 입니다, 단축키: 1번 / 단축키: 2번', True, (255, 200, 100))
                 screen.blit(info_text, (popup_x + 20, content_y))
                 
                 # DB에서 포션 아이템 불러오기
@@ -9732,65 +11103,151 @@ class GameScreen:
                         'name': p['name'],
                         'base_price': p['base_price'],
                         'effect': effect_text,
-                        'description': p.get('description', '')
+                        'description': p.get('description', ''),
+                        'rarity': p.get('rarity', 'common')
                     })
                 
+                # 그리드 설정 (스킬과 동일한 카드 형태)
+                cards_per_row = 3
+                card_width = 280
+                card_height = 200
+                card_spacing_x = 15
+                card_spacing_y = 15
+                start_x = popup_x + 30
+                start_y = content_y + 25
+                
                 # 포션 총 내용 높이
-                total_content_height = len(potions) * 80
+                rows = (len(potions) + cards_per_row - 1) // cards_per_row
+                total_content_height = rows * (card_height + card_spacing_y)
                 visible_height = scroll_area_height - 30
                 self.shop_max_scroll = max(0, total_content_height - visible_height)
                 
                 if not hasattr(self, 'shop_potion_rects'):
                     self.shop_potion_rects = {}
                 
-                item_y = content_y + 30
                 for i, potion in enumerate(potions):
-                    actual_y = item_y + i * 80 - self.shop_scroll_offset
+                    row = i // cards_per_row
+                    col = i % cards_per_row
+                    
+                    card_x = start_x + col * (card_width + card_spacing_x)
+                    card_y = start_y + row * (card_height + card_spacing_y) - self.shop_scroll_offset
                     
                     # 화면 밖에 있으면 그리지 않음
-                    if actual_y + 70 < scroll_area_y or actual_y > scroll_area_y + scroll_area_height:
+                    if card_y + card_height < scroll_area_y or card_y > scroll_area_y + scroll_area_height:
                         continue
                     
                     # 가격 및 수량 계산
                     current_price = self.calculate_potion_price(potion['id'], potion['base_price'])
                     current_count = self.inventory.get(potion['id'], {}).get('count', 0)
                     
-                    # 아이템 배경
-                    item_rect = pygame.Rect(popup_x + 20, actual_y, popup_width - 40, 70)
-                    pygame.draw.rect(screen, (40, 40, 55), item_rect, border_radius=5)
-                    pygame.draw.rect(screen, (80, 80, 100), item_rect, 2, border_radius=5)
+                    # 등급별 색상
+                    rarity_colors = {
+                        'legendary': (255, 150, 50),
+                        'rare': (100, 150, 255),
+                        'uncommon': (100, 255, 100),
+                        'common': (100, 200, 255)
+                    }
+                    border_color = rarity_colors.get(potion.get('rarity', 'common'), (100, 200, 255))
                     
-                    # 아이템 이름 + 효과 텍스트
+                    # 카드 배경 (그라디언트)
+                    card_rect = pygame.Rect(card_x, card_y, card_width, card_height)
+                    self.draw_gradient_rect(screen, card_rect, (45, 40, 50), (30, 25, 35), border_radius=10)
+                    pygame.draw.rect(screen, border_color, card_rect, 3, border_radius=10)
+                    
+                    # 보유 수량 표시 (우측 상단)
                     if current_count > 0:
-                        name_text = font_text_small.render(f'{potion["name"]} (보유: {current_count}개)', True, (255, 255, 255))
+                        count_bg = pygame.Rect(card_x + card_width - 60, card_y + 5, 50, 20)
+                        pygame.draw.rect(screen, (50, 50, 70, 200), count_bg, border_radius=5)
+                        count_text = font_tiny.render(f'{current_count}개', True, (255, 255, 100))
+                        screen.blit(count_text, (card_x + card_width - 55, card_y + 8))
+                    
+                    # 물약 아이콘 영역 (중앙 상단, 스킬처럼)
+                    icon_size = 80
+                    icon_x = card_x + (card_width - icon_size) // 2
+                    icon_y = card_y + 15
+                    
+                    # 포션 아이콘 로드
+                    potion_icon = self.load_potion_icon(potion['id'])
+                    if potion_icon:
+                        icon_img = pygame.transform.scale(potion_icon, (icon_size, icon_size))
+                        screen.blit(icon_img, (icon_x, icon_y))
                     else:
-                        name_text = font_text_small.render(potion['name'], True, (255, 255, 255))
-                    screen.blit(name_text, (popup_x + 35, actual_y + 10))
+                        # 아이콘 배경
+                        icon_rect = pygame.Rect(icon_x, icon_y, icon_size, icon_size)
+                        pygame.draw.rect(screen, (60, 50, 70), icon_rect, border_radius=8)
+                        pygame.draw.rect(screen, border_color, icon_rect, 2, border_radius=8)
+                        
+                        # 기본 포션 텍스트 표시
+                        if 'hp' in potion['id'].lower():
+                            potion_text = font_text_small.render('HP', True, (255, 100, 100))
+                        else:
+                            potion_text = font_text_small.render('MP', True, (100, 100, 255))
+                        text_rect = potion_text.get_rect(center=(icon_x + icon_size // 2, icon_y + icon_size // 2))
+                        screen.blit(potion_text, text_rect)
                     
-                    # 효과
+                    # 아이템 이름 (중앙)
+                    name_text = font_text_small.render(potion['name'], True, (255, 255, 255))
+                    name_rect = name_text.get_rect(center=(card_x + card_width // 2, card_y + 105))
+                    screen.blit(name_text, name_rect)
+                    
+                    # 효과 (중앙)
                     effect_text = font_tiny.render(potion['effect'], True, (100, 255, 100))
-                    screen.blit(effect_text, (popup_x + 35, actual_y + 32))
+                    effect_rect = effect_text.get_rect(center=(card_x + card_width // 2, card_y + 125))
+                    screen.blit(effect_text, effect_rect)
                     
-                    # 설명
-                    desc_text = font_tiny.render(potion['description'], True, (180, 180, 180))
-                    screen.blit(desc_text, (popup_x + 35, actual_y + 48))
+                    # 구매 버튼 영역 (1개, 10개, 100개)
+                    button_y = card_y + card_height - 55
+                    button_width = (card_width - 35) // 3
+                    button_height = 24
+                    button_spacing = 5
                     
-                    # 구매 버튼 영역
-                    buy_button = pygame.Rect(popup_x + popup_width - 150, actual_y + 20, 120, 30)
+                    if not hasattr(self, 'shop_potion_rects'):
+                        self.shop_potion_rects = {}
+                    if potion['id'] not in self.shop_potion_rects:
+                        self.shop_potion_rects[potion['id']] = {}
                     
-                    # 구매 가능 여부
-                    can_afford = self.gold >= current_price
-                    button_color = (50, 150, 50) if can_afford else (80, 80, 80)
+                    buy_counts = [1, 10, 100]
+                    for idx, count in enumerate(buy_counts):
+                        btn_x = card_x + 10 + idx * (button_width + button_spacing)
+                        buy_button = pygame.Rect(btn_x, button_y, button_width, button_height)
+                        
+                        total_price = current_price * count
+                        can_afford = self.gold >= total_price
+                        
+                        # 버튼 배경
+                        if can_afford:
+                            self.draw_gradient_rect(screen, buy_button, (60, 100, 60), (40, 80, 40), border_radius=4)
+                            pygame.draw.rect(screen, (100, 200, 100), buy_button, 2, border_radius=4)
+                            text_color = (255, 255, 255)
+                        else:
+                            self.draw_gradient_rect(screen, buy_button, (50, 50, 50), (35, 35, 35), border_radius=4)
+                            pygame.draw.rect(screen, (80, 80, 80), buy_button, 2, border_radius=4)
+                            text_color = (120, 120, 120)
+                        
+                        # 구매 수량 텍스트
+                        count_text = font_tiny.render(f'{count}개', True, text_color)
+                        count_rect = count_text.get_rect(center=(buy_button.centerx, buy_button.centery - 5))
+                        screen.blit(count_text, count_rect)
+                        
+                        # 구매 버튼 영역 저장
+                        self.shop_potion_rects[potion['id']][count] = buy_button
                     
-                    pygame.draw.rect(screen, button_color, buy_button, border_radius=5)
-                    pygame.draw.rect(screen, (100, 255, 100) if can_afford else (100, 100, 100), buy_button, 2, border_radius=5)
+                    # 가격 표시 (버튼 아래)
+                    price_y = button_y + button_height + 5
                     
-                    price_text = font_tiny.render(f'?? {current_price}G', True, (255, 255, 255) if can_afford else (150, 150, 150))
-                    price_rect = price_text.get_rect(center=buy_button.center)
-                    screen.blit(price_text, price_rect)
-                    
-                    # 구매 버튼 영역 저장
-                    self.shop_potion_rects[potion['id']] = buy_button
+                    for idx, count in enumerate(buy_counts):
+                        btn_x = card_x + 10 + idx * (button_width + button_spacing)
+                        total_price = current_price * count
+                        price_display = self.format_number(total_price)
+                        
+                        # 가격 텍스트
+                        price_font = self.korean_font_tiny
+                        price_text = price_font.render(f'{price_display}G', True, (255, 215, 0))
+                        price_rect = price_text.get_rect(center=(btn_x + button_width // 2, price_y + 8))
+                        screen.blit(price_text, price_rect)
+            
+            # 스크롤 영역 클리핑 해제
+            screen.set_clip(None)
             
             # 스크롤바 표시
             if hasattr(self, 'shop_max_scroll') and self.shop_max_scroll > 0:
@@ -9812,6 +11269,10 @@ class GameScreen:
         elif self.active_popup == 'enhancement':
             # 강화 팝업
             self.draw_enhancement_popup(screen)
+        
+        elif self.active_popup == 'enchantment':
+            # 마법부여 팝업
+            self.enchantment_system.draw_enchantment_popup(screen)
         
         elif self.active_popup == 'mail':
             # 우편 팝업
@@ -9849,9 +11310,9 @@ class GameScreen:
         pygame.draw.rect(screen, (100, 255, 100), popup_rect, 3, border_radius=10)
         
         # 폰트
-        font_large = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 22)
-        font_medium = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 18)
-        font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+        font_large = self.korean_font_large
+        font_medium = self.korean_font_medium
+        font_small = self.korean_font_small
         
         # 아이템 이름 (희귀도 색상)
         y_offset = popup_y + 30
@@ -9917,6 +11378,19 @@ class GameScreen:
         enhance_text_rect = enhance_text.get_rect(center=enhance_rect.center)
         screen.blit(enhance_text, enhance_text_rect)
         y_offset += 60
+        
+        # 마법부여 버튼
+        enchant_rect = pygame.Rect(button_x, y_offset, button_width, button_height)
+        self.equipment_enchant_button_rect = enchant_rect
+        
+        # 버튼 배경 (보라색 그라데이션)
+        self.draw_gradient_rect(screen, enchant_rect, (100, 80, 150), (80, 60, 130), border_radius=8)
+        pygame.draw.rect(screen, (150, 120, 200), enchant_rect, 2, border_radius=8)
+        
+        enchant_text = font_medium.render('마법부여', True, (255, 255, 255))
+        enchant_text_rect = enchant_text.get_rect(center=enchant_rect.center)
+        screen.blit(enchant_text, enchant_text_rect)
+        y_offset += 60
     
     def enhance_equipment(self):
         """장비 강화 팝업 활성화"""
@@ -9926,6 +11400,17 @@ class GameScreen:
         # 강화 팝업 활성화
         self.active_popup = 'enhancement'
         self.enhancement_target = self.selected_equipment
+        self.selected_equipment = None
+    
+    def enchant_equipment(self):
+        """장비 마법부여 팝업 활성화"""
+        if not self.selected_equipment or self.selected_equipment not in self.equipped_items:
+            return
+        
+        # 마법부여 팝업 활성화
+        self.active_popup = 'enchantment'
+        self.enchantment_system.enchant_target = self.selected_equipment
+        self.enchantment_system.selected_stat = None
         self.selected_equipment = None
     
     def draw_enhancement_popup(self, screen):
@@ -9960,10 +11445,10 @@ class GameScreen:
         pygame.draw.rect(screen, (150, 120, 60), popup_rect, 3, border_radius=12)
         
         # 폰트
-        font_title = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 22)
-        font_large = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 18)
-        font_medium = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 15)
-        font_small = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 13)
+        font_title = self.korean_font_large
+        font_large = self.korean_font_medium
+        font_medium = self.korean_font
+        font_small = self.korean_font_small
         
         # 제목 (강화)
         y_offset = popup_y + 25
@@ -9978,7 +11463,7 @@ class GameScreen:
         close_y = popup_y + 15
         close_rect = pygame.Rect(close_x, close_y, close_size, close_size)
         pygame.draw.rect(screen, (180, 50, 50), close_rect, border_radius=4)
-        close_text = font_medium.render('?', True, (255, 255, 255))
+        close_text = font_medium.render('X', True, (255, 255, 255))
         close_text_rect = close_text.get_rect(center=close_rect.center)
         screen.blit(close_text, close_text_rect)
         self.enhancement_close_button_rect = close_rect
@@ -10000,7 +11485,7 @@ class GameScreen:
         
         y_offset += 70
         
-        # 강화 사운드 ��������
+        # 강화 사운드
         import json
         rate_info = self.db.get_enhancement_rate(current_level)
         
@@ -10190,7 +11675,7 @@ class GameScreen:
             icon_x += 28
         except:
             # 아이콘 로드 실패 시 대체 표시
-            gold_emoji = font_medium.render('??', True, (255, 220, 120))
+            gold_emoji = font_medium.render('골드', True, (255, 220, 120))
             screen.blit(gold_emoji, (icon_x, mat_y))
             icon_x += 25
         
@@ -10269,7 +11754,8 @@ class GameScreen:
             return
         
         # 강화 사운드 재생
-        if self.enhancement_sound:
+        if self.enhancement_sound and self.sfx_enabled:
+            self.enhancement_sound.set_volume(self.sfx_volume)
             self.enhancement_sound.play()
         
         # 강화 진행 중 상태 설정
@@ -10306,7 +11792,7 @@ class GameScreen:
         
         # 골드 차감
         self.gold -= rate_info['gold_cost']
-        self.db.update_gold(self.user['id'], self.gold)
+        self.update_gold_db()
         
         # 성공 확률
         success_rate = float(rate_info['success_rate'])
@@ -10381,9 +11867,9 @@ class GameScreen:
         pygame.draw.rect(screen, (100, 120, 180), popup_rect, 3, border_radius=10)
         
         # 제목
-        title_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 28)
-        text_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 18)
-        button_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
+        title_font = self.korean_font_xl
+        text_font = self.korean_font_medium
+        button_font = self.korean_font
         
         title_surface = title_font.render('빌드 (스킬 트리)', True, (255, 215, 0))
         screen.blit(title_surface, (popup_x + 20, popup_y + 15))
@@ -10416,11 +11902,11 @@ class GameScreen:
                 pygame.draw.rect(screen, (60, 50, 70), passive_rect, border_radius=8)
                 pygame.draw.rect(screen, (150, 120, 180), passive_rect, 2, border_radius=8)
                 
-                small_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 15)
+                small_font = self.korean_font
                 passive_name = small_font.render(f"패시브 스킬: {passive_info['name']}", True, (255, 215, 0))
                 screen.blit(passive_name, (popup_x + 30, popup_y + 92))
                 
-                desc_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 13)
+                desc_font = self.korean_font_small
                 passive_desc = desc_font.render(passive_info['description'], True, (200, 220, 255))
                 screen.blit(passive_desc, (popup_x + 30, popup_y + 115))
         
@@ -10533,7 +12019,7 @@ class GameScreen:
                     pass
             
             if not icon_loaded:
-                icon_emoji = job_icons.get(job_id, '??')
+                icon_emoji = job_icons.get(job_id, '아이콘표시')
                 icon_text = button_font.render(icon_emoji, True, (255, 255, 255) if not is_locked else (100, 100, 100))
                 icon_text_rect = icon_text.get_rect(center=icon_rect.center)
                 screen.blit(icon_text, icon_text_rect)
@@ -10549,8 +12035,17 @@ class GameScreen:
             name_rect = name_text.get_rect(center=(card_x + card_width // 2, card_y + 115))
             screen.blit(name_text, name_rect)
             
+            # 숙련도 표시 (직업 카드 상단)
+            if job_id in self.job_proficiency and not is_locked:
+                prof = self.job_proficiency[job_id]
+                prof_font = self.korean_font_tiny
+                prof_text = f"숙련도 Lv.{prof['level']} ({prof['exp']}/{self.calculate_proficiency_exp_required(prof['level'])})"
+                prof_surface = prof_font.render(prof_text, True, (255, 215, 100))
+                prof_rect = prof_surface.get_rect(center=(card_x + card_width // 2, card_y + 8))
+                screen.blit(prof_surface, prof_rect)
+            
             # 능력치 보너스 표시
-            stat_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 10)
+            stat_font = self.korean_font_tiny
             stat_bonuses = build_stat_bonuses.get(job_id, {})
             
             if stat_bonuses and not is_locked:
@@ -10578,13 +12073,21 @@ class GameScreen:
                         stat2 = stat_font.render(line2, True, (150, 220, 150))
                         stat2_rect = stat2.get_rect(center=(card_x + card_width // 2, card_y + 152))
                         screen.blit(stat2, stat2_rect)
+                
+                # 숙련도 보너스 표시 (직업별 특화 보너스)
+                if job_id in self.job_proficiency:
+                    bonuses = self.get_job_proficiency_bonus(job_id)
+                    prof_bonus_text = f"숙련+{bonuses['damage']:.1f}%"
+                    prof_bonus_surface = stat_font.render(prof_bonus_text, True, (100, 200, 255))
+                    prof_bonus_rect = prof_bonus_surface.get_rect(center=(card_x + card_width // 2, card_y + 165))
+                    screen.blit(prof_bonus_surface, prof_bonus_rect)
             elif is_locked:
                 desc_text = stat_font.render('(능력치 잠김)', True, (100, 100, 100))
                 desc_rect = desc_text.get_rect(center=(card_x + card_width // 2, card_y + 145))
                 screen.blit(desc_text, desc_rect)
         
         # 안내 문구
-        info_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+        info_font = self.korean_font_small
         info_text = info_font.render('2차 직업을 선택해주세요. 선택 후에는 변경할 수 없습니다.', True, (200, 200, 220))
         info_rect = info_text.get_rect(center=(popup_x + popup_width // 2, popup_y + popup_height - 40))
         screen.blit(info_text, info_rect)
@@ -10617,28 +12120,40 @@ class GameScreen:
         """우편 팝업 그리기"""
         # 오버레이
         overlay = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 180))
+        overlay.fill((0, 0, 0, 200))
         screen.blit(overlay, (0, 0))
         
         # 팝업 영역
-        popup_width = 900
-        popup_height = 700
+        popup_width = 950
+        popup_height = 680
         popup_x = (self.width - popup_width) // 2
         popup_y = (self.height - popup_height) // 2
         popup_rect = pygame.Rect(popup_x, popup_y, popup_width, popup_height)
         
         self.popup_rect = popup_rect
-        pygame.draw.rect(screen, (30, 30, 45), popup_rect, border_radius=10)
-        pygame.draw.rect(screen, (100, 180, 255), popup_rect, 3, border_radius=10)
+        # 그라데이션 배경
+        for i in range(popup_height):
+            ratio = i / popup_height
+            r = int(25 + (35 - 25) * ratio)
+            g = int(30 + (40 - 30) * ratio)
+            b = int(50 + (60 - 50) * ratio)
+            pygame.draw.line(screen, (r, g, b), (popup_x, popup_y + i), (popup_x + popup_width, popup_y + i))
+        
+        pygame.draw.rect(screen, (80, 100, 130), popup_rect, 2, border_radius=10)
         
         # 폰트
-        title_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 28)
-        text_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
-        small_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+        title_font = self.korean_font_xl
+        text_font = self.korean_font
+        small_font = self.korean_font_small
+        
+        # 상단 헤더 영역
+        header_rect = pygame.Rect(popup_x, popup_y, popup_width, 60)
+        pygame.draw.rect(screen, (35, 40, 55), header_rect)
+        pygame.draw.line(screen, (80, 100, 130), (popup_x, popup_y + 60), (popup_x + popup_width, popup_y + 60), 2)
         
         # 제목
-        title = title_font.render('우편함', True, (100, 180, 255))
-        screen.blit(title, (popup_x + 20, popup_y + 15))
+        title = title_font.render('우편함', True, (200, 220, 240))
+        screen.blit(title, (popup_x + 25, popup_y + 15))
         
         # 우편 데이터 로드
         if not hasattr(self, 'mail_loaded'):
@@ -10647,112 +12162,260 @@ class GameScreen:
         
         mails = self.mail_system.mail_list
         
+        # 탭 영역 (받은 우편 / 보낸 우편)
+        tab_y = popup_y + 60
+        tab_height = 45
+        tab1_rect = pygame.Rect(popup_x + 20, tab_y + 10, 150, tab_height - 10)
+        
+        # 받은 우편 탭 (활성)
+        pygame.draw.rect(screen, (50, 60, 80), tab1_rect, border_radius=5)
+        tab1_text = text_font.render(f'받은 우편 ({len(mails)})', True, (220, 220, 240))
+        tab1_text_rect = tab1_text.get_rect(center=tab1_rect.center)
+        screen.blit(tab1_text, tab1_text_rect)
+        
         # 목록: 우편 리스트
         list_x = popup_x + 20
-        list_y = popup_y + 70
-        list_width = 350
-        list_height = popup_height - 100
+        list_y = popup_y + 110
+        list_width = 380
+        list_height = popup_height - 130
         
-        pygame.draw.rect(screen, (20, 25, 35), (list_x, list_y, list_width, list_height), border_radius=8)
-        
-        # 헤더 텍스트
-        header_text = text_font.render(f'우편함 ({len(mails)}통)', True, (180, 200, 220))
-        screen.blit(header_text, (list_x + 10, list_y + 10))
+        pygame.draw.rect(screen, (25, 30, 40), (list_x, list_y, list_width, list_height), border_radius=8)
+        pygame.draw.rect(screen, (60, 70, 90), (list_x, list_y, list_width, list_height), 1, border_radius=8)
         
         # 우편 리스트 그리기
-        mail_y = list_y + 45
-        for idx, mail in enumerate(mails[:10]):  # 최대 10개 표시
-            mail_rect = pygame.Rect(list_x + 10, mail_y, list_width - 20, 50)
+        mail_y = list_y + 10
+        for idx, mail in enumerate(mails[:9]):  # 최대 9개 표시
+            mail_rect = pygame.Rect(list_x + 10, mail_y, list_width - 20, 65)
             
-            # 우편 읽음 상태
-            if not mail.get('is_read'):
-                pygame.draw.rect(screen, (50, 60, 80), mail_rect, border_radius=5)
+            # 선택된 우편 강조
+            is_selected = self.mail_system.selected_mail and self.mail_system.selected_mail['id'] == mail['id']
+            
+            if is_selected:
+                pygame.draw.rect(screen, (60, 75, 100), mail_rect, border_radius=6)
+                pygame.draw.rect(screen, (100, 140, 180), mail_rect, 2, border_radius=6)
             else:
-                pygame.draw.rect(screen, (35, 40, 50), mail_rect, border_radius=5)
+                # 우편 읽음 상태
+                if not mail.get('is_read'):
+                    pygame.draw.rect(screen, (45, 55, 75), mail_rect, border_radius=6)
+                else:
+                    pygame.draw.rect(screen, (35, 40, 55), mail_rect, border_radius=6)
+                pygame.draw.rect(screen, (60, 70, 90), mail_rect, 1, border_radius=6)
             
-            pygame.draw.rect(screen, (80, 100, 120), mail_rect, 2, border_radius=5)
+            # 상단: 발신자 + 시간
+            sender = mail.get('sender_name', '시스템') if mail['sender_id'] != 0 else '시스템'
+            if sender == 'wadmin':
+                sender = '고객지원'
+            sender_color = (255, 215, 100) if mail['sender_id'] == 0 or sender == '고객지원' else (150, 170, 190)
+            sender_text = small_font.render(f'발신: {sender}', True, sender_color)
+            screen.blit(sender_text, (mail_rect.x + 12, mail_rect.y + 8))
             
-            # 발신자 상태
-            sender = mail.get('sender_name', '알 수 없음') if mail['sender_id'] != 0 else '?? 알 수 없음'
-            subject = mail['subject'][:20]
+            # 중앙: 제목
+            subject = mail['subject'][:30] + '...' if len(mail['subject']) > 30 else mail['subject']
+            subject_text = text_font.render(subject, True, (220, 220, 240) if not mail.get('is_read') else (180, 180, 200))
+            screen.blit(subject_text, (mail_rect.x + 12, mail_rect.y + 28))
             
-            sender_text = small_font.render(f'from: {sender}', True, (150, 170, 190))
-            subject_text = text_font.render(subject, True, (220, 220, 240))
+            # 하단: 첨부물 표시
+            attach_x = mail_rect.x + 12
+            attach_y = mail_rect.y + 48
+            max_x = mail_rect.right - 15  # 상자 밖으로 벗어나지 않도록 최대 x 좌표
             
-            screen.blit(sender_text, (mail_rect.x + 10, mail_rect.y + 5))
-            screen.blit(subject_text, (mail_rect.x + 10, mail_rect.y + 25))
-            
-            # 첨부물 표시
-            if mail.get('gold', 0) > 0 or mail.get('items'):
-                attach_icon = small_font.render('첨부: ', True, (255, 200, 100))
-                screen.blit(attach_icon, (mail_rect.right - 30, mail_rect.y + 15))
+            if not mail.get('received') and (mail.get('gold', 0) > 0 or mail.get('diamonds', 0) > 0 or mail.get('items')):
+                # 골드
+                if mail.get('gold', 0) > 0 and attach_x < max_x:
+                    if self.mail_gold_icon:
+                        screen.blit(self.mail_gold_icon, (attach_x, attach_y - 2))
+                        gold_text = small_font.render(f'{mail["gold"]:,}', True, (255, 215, 0))
+                        text_width = gold_text.get_width()
+                        if attach_x + 24 + text_width < max_x:
+                            screen.blit(gold_text, (attach_x + 24, attach_y))
+                            attach_x += 24 + text_width + 10
+                    else:
+                        gold_text = small_font.render(f'💰 {mail["gold"]:,}', True, (255, 215, 0))
+                        text_width = gold_text.get_width()
+                        if attach_x + text_width < max_x:
+                            screen.blit(gold_text, (attach_x, attach_y))
+                            attach_x += text_width + 10
+                
+                # 다이아
+                if mail.get('diamonds', 0) > 0 and attach_x < max_x:
+                    if self.mail_diamond_icon:
+                        screen.blit(self.mail_diamond_icon, (attach_x, attach_y - 2))
+                        dia_text = small_font.render(f'{mail["diamonds"]:,}', True, (100, 200, 255))
+                        text_width = dia_text.get_width()
+                        if attach_x + 24 + text_width < max_x:
+                            screen.blit(dia_text, (attach_x + 24, attach_y))
+                            attach_x += 24 + text_width + 10
+                    else:
+                        dia_text = small_font.render(f'💎 {mail["diamonds"]:,}', True, (100, 200, 255))
+                        text_width = dia_text.get_width()
+                        if attach_x + text_width < max_x:
+                            screen.blit(dia_text, (attach_x, attach_y))
+                            attach_x += text_width + 10
+                
+                # 아이템
+                if mail.get('items') and attach_x < max_x:
+                    if self.mail_item_icon:
+                        screen.blit(self.mail_item_icon, (attach_x, attach_y - 2))
+                        item_text = small_font.render('아이템', True, (150, 220, 150))
+                        if attach_x + 24 + item_text.get_width() < max_x:
+                            screen.blit(item_text, (attach_x + 24, attach_y))
+                    else:
+                        item_text = small_font.render('📦 아이템', True, (150, 220, 150))
+                        if attach_x + item_text.get_width() < max_x:
+                            screen.blit(item_text, (attach_x, attach_y))
+            elif mail.get('received'):
+                received_text = small_font.render('✓ 수령 완료', True, (100, 200, 100))
+                screen.blit(received_text, (mail_rect.x + 12, mail_rect.y + 48))
             
             # 우편 클릭 영역
             if not hasattr(self, 'mail_rects'):
                 self.mail_rects = {}
             self.mail_rects[idx] = (mail_rect, mail)
             
-            mail_y += 55
+            mail_y += 70
         
         # 상세: 우편 내용 (선택된 우편 표시 영역)
         detail_x = list_x + list_width + 20
-        detail_y = popup_y + 70
+        detail_y = popup_y + 110
         detail_width = popup_width - list_width - 60
-        detail_height = popup_height - 100
+        detail_height = popup_height - 130
         
-        pygame.draw.rect(screen, (20, 25, 35), (detail_x, detail_y, detail_width, detail_height), border_radius=8)
+        pygame.draw.rect(screen, (25, 30, 40), (detail_x, detail_y, detail_width, detail_height), border_radius=8)
+        pygame.draw.rect(screen, (60, 70, 90), (detail_x, detail_y, detail_width, detail_height), 1, border_radius=8)
         
         if self.mail_system.selected_mail:
             mail = self.mail_system.selected_mail
             
+            # 상단 헤더 영역
+            header_rect = pygame.Rect(detail_x, detail_y, detail_width, 60)
+            pygame.draw.rect(screen, (35, 45, 60), header_rect)
+            
             # 제목
-            subject_text = text_font.render(mail['subject'], True, (220, 220, 240))
-            screen.blit(subject_text, (detail_x + 15, detail_y + 15))
+            subject_text = self.korean_font_medium.render(mail['subject'], True, (230, 230, 250))
+            screen.blit(subject_text, (detail_x + 20, detail_y + 12))
             
             # 발신자
-            sender = mail.get('sender_name', '알 수 없음') if mail['sender_id'] != 0 else '알 수 없음'
-            sender_text = small_font.render(f'발신자: {sender}', True, (150, 170, 190))
-            screen.blit(sender_text, (detail_x + 15, detail_y + 45))
+            sender = mail.get('sender_name', '시스템') if mail['sender_id'] != 0 else '시스템'
+            if sender == 'wadmin':
+                sender = '고객지원'
+            sender_color = (255, 215, 100) if mail['sender_id'] == 0 or sender == '고객지원' else (160, 180, 200)
+            sender_text = small_font.render(f'발신자: {sender}', True, sender_color)
+            screen.blit(sender_text, (detail_x + 20, detail_y + 38))
             
-            # 내용
+            # 내용 영역
+            content_y = detail_y + 75
             content = mail.get('content', '')
-            content_y = detail_y + 80
-            for line in content.split('\n')[:15]:  # �ִ� 15��
-                line_text = small_font.render(line[:40], True, (200, 200, 220))
-                screen.blit(line_text, (detail_x + 15, content_y))
-                content_y += 20
+            for line in content.split('\n')[:12]: 
+                line_text = small_font.render(line[:50], True, (200, 210, 230))
+                screen.blit(line_text, (detail_x + 20, content_y))
+                content_y += 22
             
-            # 골드
-            if mail.get('gold', 0) > 0:
-                gold_text = text_font.render(f'골드: {mail["gold"]:,}', True, (255, 215, 0))
-                screen.blit(gold_text, (detail_x + 15, detail_y + detail_height - 100))
+            # 보상 영역 (하단)
+            reward_y = detail_y + detail_height - 180
             
-            # 아이템
-            if not mail.get('received') and (mail.get('gold', 0) > 0 or mail.get('items')):
-                btn_rect = pygame.Rect(detail_x + 15, detail_y + detail_height - 50, 120, 35)
-                pygame.draw.rect(screen, (50, 150, 50), btn_rect, border_radius=5)
-                pygame.draw.rect(screen, (100, 200, 100), btn_rect, 2, border_radius=5)
-                btn_text = text_font.render('수령하기', True, (255, 255, 255))
-                btn_text_rect = btn_text.get_rect(center=btn_rect.center)
+            # 보상 헤더
+            if mail.get('gold', 0) > 0 or mail.get('diamonds', 0) > 0 or mail.get('items'):
+                reward_header = text_font.render('🎁 보상 목록', True, (200, 220, 240))
+                screen.blit(reward_header, (detail_x + 20, reward_y))
+                
+                reward_box_y = reward_y + 30
+                reward_box_rect = pygame.Rect(detail_x + 20, reward_box_y, detail_width - 40, 90)
+                pygame.draw.rect(screen, (40, 50, 70), reward_box_rect, border_radius=6)
+                pygame.draw.rect(screen, (80, 100, 130), reward_box_rect, 1, border_radius=6)
+                
+                # 보상 내용
+                reward_text_y = reward_box_y + 15
+                reward_icon_x = detail_x + 35
+                
+                # 골드
+                if mail.get('gold', 0) > 0:
+                    if self.mail_gold_icon:
+                        # 큰 아이콘 (24x24)
+                        large_icon = pygame.transform.scale(self.mail_gold_icon, (24, 24))
+                        screen.blit(large_icon, (reward_icon_x, reward_text_y - 2))
+                        gold_text = text_font.render(f'골드: {mail["gold"]:,}', True, (255, 215, 0))
+                        screen.blit(gold_text, (reward_icon_x + 30, reward_text_y))
+                    else:
+                        gold_text = text_font.render(f'💰 골드: {mail["gold"]:,}', True, (255, 215, 0))
+                        screen.blit(gold_text, (reward_icon_x, reward_text_y))
+                    reward_text_y += 25
+                
+                # 다이아
+                if mail.get('diamonds', 0) > 0:
+                    if self.mail_diamond_icon:
+                        # 큰 아이콘 (24x24)
+                        large_icon = pygame.transform.scale(self.mail_diamond_icon, (24, 24))
+                        screen.blit(large_icon, (reward_icon_x, reward_text_y - 2))
+                        dia_text = text_font.render(f'다이아: {mail["diamonds"]:,}', True, (100, 200, 255))
+                        screen.blit(dia_text, (reward_icon_x + 30, reward_text_y))
+                    else:
+                        dia_text = text_font.render(f'💎 다이아: {mail["diamonds"]:,}', True, (100, 200, 255))
+                        screen.blit(dia_text, (reward_icon_x, reward_text_y))
+                    reward_text_y += 25
+                
+                # 아이템
+                if mail.get('items'):
+                    # 아이템 파싱
+                    import json
+                    try:
+                        items = json.loads(mail['items']) if isinstance(mail['items'], str) else mail['items']
+                        if items:
+                            for item in items[:3]:  # 최대 3개까지
+                                if self.mail_item_icon:
+                                    large_icon = pygame.transform.scale(self.mail_item_icon, (24, 24))
+                                    screen.blit(large_icon, (reward_icon_x, reward_text_y - 2))
+                                    item_name = item.get('name', '아이템')
+                                    item_qty = item.get('quantity', 1)
+                                    item_text = text_font.render(f'{item_name} x{item_qty}', True, (150, 220, 150))
+                                    screen.blit(item_text, (reward_icon_x + 30, reward_text_y))
+                                else:
+                                    item_name = item.get('name', '아이템')
+                                    item_qty = item.get('quantity', 1)
+                                    item_text = text_font.render(f'📦 {item_name} x{item_qty}', True, (150, 220, 150))
+                                    screen.blit(item_text, (reward_icon_x, reward_text_y))
+                                reward_text_y += 25
+                    except:
+                        if self.mail_item_icon:
+                            large_icon = pygame.transform.scale(self.mail_item_icon, (24, 24))
+                            screen.blit(large_icon, (reward_icon_x, reward_text_y - 2))
+                            item_text = text_font.render('아이템 첨부', True, (150, 220, 150))
+                            screen.blit(item_text, (reward_icon_x + 30, reward_text_y))
+                        else:
+                            item_text = text_font.render(f'📦 아이템 첨부', True, (150, 220, 150))
+                            screen.blit(item_text, (reward_icon_x, reward_text_y))
+            
+            # 버튼 영역
+            btn_y = detail_y + detail_height - 50
+            
+            if not mail.get('received') and (mail.get('gold', 0) > 0 or mail.get('diamonds', 0) > 0 or mail.get('items')):
+                # 수령하기 버튼
+                receive_btn_rect = pygame.Rect(detail_x + 20, btn_y, 130, 40)
+                pygame.draw.rect(screen, (60, 140, 60), receive_btn_rect, border_radius=6)
+                pygame.draw.rect(screen, (100, 200, 100), receive_btn_rect, 2, border_radius=6)
+                btn_text = text_font.render('✔ 수령하기', True, (255, 255, 255))
+                btn_text_rect = btn_text.get_rect(center=receive_btn_rect.center)
                 screen.blit(btn_text, btn_text_rect)
-                self.mail_receive_btn = btn_rect
+                self.mail_receive_btn = receive_btn_rect
             elif mail.get('received'):
-                received_text = small_font.render('수령 완료', True, (100, 200, 100))
-                screen.blit(received_text, (detail_x + 15, detail_y + detail_height - 50))
+                received_text = text_font.render('✓ 수령 완료', True, (100, 200, 100))
+                screen.blit(received_text, (detail_x + 20, btn_y + 10))
             
             # 삭제 버튼
-            del_btn_rect = pygame.Rect(detail_x + detail_width - 135, detail_y + detail_height - 50, 120, 35)
-            pygame.draw.rect(screen, (150, 50, 50), del_btn_rect, border_radius=5)
-            pygame.draw.rect(screen, (200, 100, 100), del_btn_rect, 2, border_radius=5)
-            del_btn_text = text_font.render('삭제', True, (255, 255, 255))
+            del_btn_rect = pygame.Rect(detail_x + detail_width - 150, btn_y, 130, 40)
+            pygame.draw.rect(screen, (140, 50, 50), del_btn_rect, border_radius=6)
+            pygame.draw.rect(screen, (200, 80, 80), del_btn_rect, 2, border_radius=6)
+            del_btn_text = text_font.render('🗑️ 삭제', True, (255, 255, 255))
             del_btn_text_rect = del_btn_text.get_rect(center=del_btn_rect.center)
             screen.blit(del_btn_text, del_btn_text_rect)
             self.mail_delete_btn = del_btn_rect
         else:
             # 선택된 우편 없음
-            no_select = text_font.render('선택된 우편이 없습니다', True, (120, 120, 140))
-            no_select_rect = no_select.get_rect(center=(detail_x + detail_width // 2, detail_y + detail_height // 2))
-            screen.blit(no_select, no_select_rect)
+            no_select_icon = self.korean_font_xl.render('✉️', True, (80, 90, 110))
+            no_select_text = text_font.render('우편을 선택하세요', True, (120, 130, 150))
+            icon_rect = no_select_icon.get_rect(center=(detail_x + detail_width // 2, detail_y + detail_height // 2 - 30))
+            text_rect = no_select_text.get_rect(center=(detail_x + detail_width // 2, detail_y + detail_height // 2 + 20))
+            screen.blit(no_select_icon, icon_rect)
+            screen.blit(no_select_text, text_rect)
         
         # 닫기 버튼
         self.popup_close_rect = pygame.Rect(popup_x + popup_width - 40, popup_y + 10, 30, 30)
@@ -10777,12 +12440,12 @@ class GameScreen:
         pygame.draw.rect(screen, (100, 120, 180), popup_rect, 3, border_radius=10)
         
         # 제목
-        title_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 28)
+        title_font = self.korean_font_xl
         title_surface = title_font.render('로어 팝업 (반투명 배경)', True, (255, 215, 0))
         screen.blit(title_surface, (popup_x + 20, popup_y + 15))
         
         # 탭 영역
-        tab_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 18)
+        tab_font = self.korean_font_medium
         tab_y = popup_y + 80
         tabs = [('monsters', '몬스터'), ('npcs', 'NPC'), ('world', '세계'), ('sets', '세트'), ('equipment', '장비')]
         tab_rects = {}
@@ -10812,8 +12475,8 @@ class GameScreen:
         pygame.draw.rect(screen, (15, 20, 30), content_rect, border_radius=5)
         
         # 아이템 이름 표시
-        item_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
-        desc_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 14)
+        item_font = self.korean_font
+        desc_font = self.korean_font_small
         
         y_offset = content_rect.y + 20
         items = self.lore_system.get_current_data()
@@ -10824,9 +12487,9 @@ class GameScreen:
             
             # 이름/레벨
             if 'name' in item:
-                name_text = f"[{item.get('level', '?')}] {item['name']}"
+                name_text = f"[{item.get('level', '레벨')}] {item['name']}"
             else:
-                name_text = item.get('title', '???')
+                name_text = item.get('title', '아이템명')
             
             name_surface = item_font.render(name_text, True, (255, 220, 100))
             screen.blit(name_surface, (content_rect.x + 20, y_offset))
@@ -10847,6 +12510,42 @@ class GameScreen:
             
             y_offset += 15  # 다음 아이템
     
+    def reload_settings(self):
+        """설정 다시 로드 - 설정 화면에서 변경한 값들을 적용"""
+        # DB에서 최신 설정 로드
+        if self.character:
+            stats = self.db.get_player_stats_by_character(self.character['id'])
+        else:
+            stats = self.db.get_player_stats(self.user['id'])
+        
+        if stats:
+            # 오디오 설정
+            self.bgm_enabled = stats.get('bgm_enabled') if stats.get('bgm_enabled') is not None else True
+            self.sfx_enabled = stats.get('sfx_enabled') if stats.get('sfx_enabled') is not None else True
+            self.bgm_volume = float(stats.get('bgm_volume') or 0.3)
+            self.sfx_volume = float(stats.get('sfx_volume') or 0.5)
+            
+            # 배경음 볼륨 적용
+            if self.bgm_enabled:
+                pygame.mixer.music.set_volume(self.bgm_volume)
+            else:
+                pygame.mixer.music.set_volume(0)
+            
+            # 그래픽 설정
+            self.graphics_quality = stats.get('graphics_quality') or 2
+            self.fps_limit = stats.get('frame_rate') or 60
+            self.enable_particles = stats.get('enable_particles') if stats.get('enable_particles') is not None else True
+            self.enable_screen_shake = stats.get('enable_screen_shake') if stats.get('enable_screen_shake') is not None else True
+            self.show_damage_numbers = stats.get('show_damage_text') if stats.get('show_damage_text') is not None else True
+            self.show_floating_messages = stats.get('show_floating_messages') if stats.get('show_floating_messages') is not None else True
+            self.enable_impact_waves = stats.get('enable_impact_waves') if stats.get('enable_impact_waves') is not None else True
+            
+            # 기타 설정
+            self.show_notifications = stats.get('notifications_enabled') if stats.get('notifications_enabled') is not None else True
+            self.ui_update_interval = stats.get('ui_update_interval') or 2
+            
+            print(f"설정이 적용되었습니다: FPS={self.fps_limit}, 그래픽={self.graphics_quality}")
+    
     def save_and_cleanup(self):
         """저장 및 정리"""
         # 게임 데이터 저장
@@ -10856,7 +12555,32 @@ class GameScreen:
         # 사용자 오프라인 처리 (서버에 알림)
         self.db.set_user_offline(self.user['id'])
         
+        # 메모리 정리
+        self.cleanup_memory()
+        
         print("저장 완료!")
+    
+    def cleanup_memory(self):
+        """메모리 정리 - 사용하지 않는 리소스 해제"""
+        # 리스트 초기화
+        self.floating_messages.clear()
+        self.damage_texts.clear()
+        self.notifications.clear()
+        self.active_hit_animations.clear()
+        self.critical_effects.clear()
+        self.lightning_bolts.clear()
+        self.impact_waves.clear()
+        self.click_timestamps.clear()
+        
+        # 이미지 캐시 정리 (큰 이미지만)
+        if hasattr(self, 'scarecrow_scaled_cache'):
+            self.scarecrow_scaled_cache = None
+        
+        # 스킬 아이콘 캐시 정리
+        if hasattr(self, 'skill_icons'):
+            self.skill_icons.clear()
+        
+        print("메모리 정리 완료")
     
     def draw_quest_window(self, screen):
         """퀘스트 창 그리기 - 반투명 배경, 창 영역, 닫기 버튼, 탭, 퀘스트 목록"""
@@ -10876,7 +12600,7 @@ class GameScreen:
         pygame.draw.rect(screen, (100, 120, 150), window_rect, 3)  # 테두리
         
         # 제목
-        title_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 28)
+        title_font = self.korean_font_xl
         title_text = title_font.render('퀘스트 창', True, (255, 230, 150))
         title_rect = title_text.get_rect(center=(window_x + window_width // 2, window_y + 30))
         screen.blit(title_text, title_rect)
@@ -10915,7 +12639,7 @@ class GameScreen:
                 pygame.draw.rect(screen, (40, 45, 60), tab_rect)
                 pygame.draw.rect(screen, (80, 90, 110), tab_rect, 2)
             
-            tab_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 16)
+            tab_font = self.korean_font
             tab_text = tab_font.render(cat_name, True, (255, 255, 255))
             tab_text_rect = tab_text.get_rect(center=tab_rect.center)
             screen.blit(tab_text, tab_text_rect)
@@ -10937,8 +12661,8 @@ class GameScreen:
         # 퀘스트 목록 클리핑 (스크롤 영역)
         screen.set_clip(list_rect)
         
-        quest_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 15)
-        quest_desc_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 13)
+        quest_font = self.korean_font
+        quest_desc_font = self.korean_font_small
         
         # 퀘스트 상태
         grid_cols = 2  # 2열
@@ -11118,6 +12842,16 @@ class GameScreen:
                 self.quest_scroll_offset = max(0, min(self.quest_scroll_offset, max_scroll))
         
         elif event.type == pygame.MOUSEMOTION:
+            # MOUSEMOTION 이벤트 throttle (초당 60회로 제한)
+            current_time = time.time()
+            if not hasattr(self, '_last_mouse_motion_time'):
+                self._last_mouse_motion_time = 0
+            
+            if current_time - self._last_mouse_motion_time < 0.016:  # 16ms (60 FPS)
+                return False
+            
+            self._last_mouse_motion_time = current_time
+            
             # 설정 팝업 드래그 처리
             if self.active_popup == 'settings' and event.buttons[0]:  # 마우스 왼쪽 버튼이 눌린 상태에서
                 if self.settings_manager.handle_settings_drag(pygame.mouse.get_pos()):
@@ -11220,12 +12954,28 @@ class GameScreen:
             pygame.draw.rect(screen, (60, 140, 220), button_rect, border_radius=10)
         
         pygame.draw.rect(screen, (100, 200, 255), button_rect, 2, border_radius=10)
-        
-        button_text = self.korean_font_medium.render('업데이트 진행', True, (255, 255, 255))
-        button_text_rect = button_text.get_rect(center=button_rect.center)
-        screen.blit(button_text, button_text_rect)
-        
-        # 버튼 영역 저장
-        self.update_alert_button = button_rect
+    
+    def check_force_logout(self):
+        """강제 로그아웃 체크"""
+        try:
+            cursor = self.db.connection.cursor(dictionary=True)
+            cursor.execute("SELECT force_logout FROM users WHERE id = %s", (self.user['id'],))
+            result = cursor.fetchone()
+            cursor.close()
+            
+            if result and result['force_logout'] == 1:
+                # 강제 로그아웃 플래그 초기화
+                cursor = self.db.connection.cursor()
+                cursor.execute("UPDATE users SET force_logout = 0 WHERE id = %s", (self.user['id'],))
+                self.db.connection.commit()
+                cursor.close()
+                
+                # 게임 종료
+                print("관리자에 의해 강제 로그아웃되었습니다.")
+                pygame.quit()
+                import sys
+                sys.exit(0)
+        except Exception as e:
+            print(f"강제 로그아웃 체크 오류: {e}")
 
 

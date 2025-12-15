@@ -85,7 +85,7 @@ class UIRenderer:
             ('achievement', '업적(U)'),
             ('title', '칭호(T)'),
             ('shop', '상점(S)'),
-            ('market', '우편함(📮)'),
+            ('market', '우편함(O)'),
             ('settings', '설정')
         ]
         
@@ -133,6 +133,61 @@ class UIRenderer:
         # 텍스트
         top_info_surface = self.korean_font_small.render(info_text, True, (220, 240, 255))
         screen.blit(top_info_surface, (15, 48))
+        
+        # 상자 레벨 텍스트 위치 계산 및 툴팁 표시
+        box_level_text = f"상자레벨: Lv.{g.box_level}"
+        box_level_start_idx = info_text.rfind(box_level_text)
+        
+        if box_level_start_idx != -1:
+            # 상자 레벨 텍스트 앞부분까지의 너비 계산
+            text_before_box_level = info_text[:box_level_start_idx]
+            text_before_width = self.korean_font_small.size(text_before_box_level)[0]
+            box_level_width = self.korean_font_small.size(box_level_text)[0]
+            
+            # 상자 레벨 텍스트 영역
+            box_level_rect = pygame.Rect(15 + text_before_width, 48, box_level_width, 20)
+            
+            # 마우스 위치 확인
+            mouse_pos = pygame.mouse.get_pos()
+            if box_level_rect.collidepoint(mouse_pos):
+                # 툴팁 표시
+                tooltip_lines = [
+                    f"현재 클릭횟수: {g.box_open_count}",
+                    "",
+                    "Lv1: 0~99 클릭 - 언커먼 포함",
+                    "Lv2: 100~399 클릭 - 언커먼 제외",
+                    "Lv3: 400~699 클릭 - 커먼 제외",
+                    "Lv4: 700~999 클릭 - 레어 제외",
+                    "Lv5: 1000+ 클릭 - 에픽 제외"
+                ]
+                
+                # 툴팁 크기 계산
+                tooltip_font = self.korean_font_small
+                line_height = 22
+                tooltip_padding = 10
+                max_line_width = max(tooltip_font.size(line)[0] for line in tooltip_lines)
+                tooltip_width = max_line_width + tooltip_padding * 2
+                tooltip_height = len(tooltip_lines) * line_height + tooltip_padding * 2
+                
+                # 툴팁 위치 (마우스 아래)
+                tooltip_x = mouse_pos[0] + 10
+                tooltip_y = mouse_pos[1] + 10
+                
+                # 화면 밖으로 나가지 않도록 조정
+                if tooltip_x + tooltip_width > self.width:
+                    tooltip_x = mouse_pos[0] - tooltip_width - 10
+                if tooltip_y + tooltip_height > self.height:
+                    tooltip_y = mouse_pos[1] - tooltip_height - 10
+                
+                # 툴팁 배경
+                tooltip_rect = pygame.Rect(tooltip_x, tooltip_y, tooltip_width, tooltip_height)
+                pygame.draw.rect(screen, (30, 30, 40, 240), tooltip_rect, border_radius=5)
+                pygame.draw.rect(screen, (100, 150, 200), tooltip_rect, 2, border_radius=5)
+                
+                # 툴팁 텍스트
+                for i, line in enumerate(tooltip_lines):
+                    text_surface = tooltip_font.render(line, True, (220, 240, 255))
+                    screen.blit(text_surface, (tooltip_x + tooltip_padding, tooltip_y + tooltip_padding + i * line_height))
         
     
     def draw_hp_mp_gauges(self, screen):
@@ -187,6 +242,18 @@ class UIRenderer:
         mp_text = hp_font.render(f"MP: {g.player_mp}/{g.player_max_mp}", True, (255, 255, 255))
         mp_text_rect = mp_text.get_rect(center=(mp_gauge_x + mp_gauge_width // 2, gauge_y + gauge_height // 2))
         screen.blit(mp_text, mp_text_rect)
+        
+        # 세트 보너스 정보 표시 (MP 게이지 오른쪽)
+        if hasattr(g, 'set_bonuses') and g.set_bonuses:
+            set_info_x = mp_gauge_x + mp_gauge_width + 20
+            set_info_y = gauge_y
+            
+            set_font = pygame.font.Font(get_resource_path('fonts/NanumGothic.ttf'), 11)
+            for set_name, set_data in g.set_bonuses.items():
+                pieces = set_data['pieces']
+                set_text = set_font.render(f"[{set_name}×{pieces}]", True, (180, 230, 255))
+                screen.blit(set_text, (set_info_x, set_info_y))
+                set_info_x += set_text.get_width() + 8
     
     def draw_floating_messages(self, screen):
         """플로팅 메시지 그리기 (자동저장, 획득 등)"""

@@ -4,5 +4,6 @@
 from .loading import LoadingScreen
 from .login import LoginScreen
 from .update import UpdateScreen
+from .character_selection import CharacterSelectionScreen
 
-__all__ = ['LoadingScreen', 'LoginScreen', 'UpdateScreen']
+__all__ = ['LoadingScreen', 'LoginScreen', 'UpdateScreen', 'CharacterSelectionScreen']

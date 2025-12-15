@@ -118,18 +118,28 @@ class GameDataLoader:
                 ('accuracy', 'talent'): '궁사',
                 ('talent', 'dexterity'): '암살자',
                 ('dexterity', 'talent'): '암살자',
+                ('talent', 'politics'): '권력가',
+                ('politics', 'talent'): '권력가',
                 ('charm', 'wisdom'): '마법사',
                 ('wisdom', 'charm'): '마법사',
                 ('charm', 'accuracy'): '사냥꾼',
                 ('accuracy', 'charm'): '사냥꾼',
                 ('charm', 'dexterity'): '음유시인',
                 ('dexterity', 'charm'): '음유시인',
+                ('charm', 'politics'): '흑막',
+                ('politics', 'charm'): '흑막',
                 ('wisdom', 'accuracy'): '영혼술사',
                 ('accuracy', 'wisdom'): '영혼술사',
                 ('wisdom', 'dexterity'): '흑마법사',
                 ('dexterity', 'wisdom'): '흑마법사',
+                ('wisdom', 'politics'): '선동가',
+                ('politics', 'wisdom'): '선동가',
                 ('accuracy', 'dexterity'): '야만전사',
-                ('dexterity', 'accuracy'): '야만전사'
+                ('dexterity', 'accuracy'): '야만전사',
+                ('accuracy', 'politics'): '부패자',
+                ('politics', 'accuracy'): '부패자',
+                ('dexterity', 'politics'): '독재자',
+                ('politics', 'dexterity'): '독재자'
             }
     
     def _load_job_passive_skills(self) -> Dict[str, Dict[str, Any]]:
@@ -163,7 +173,7 @@ class GameDataLoader:
             return {
                 '마녀': {
                     'name': '마력 증폭',
-                    'description': '치명타 발동 시 다음 공격의 데미지가 20% 증가',
+                    'description': '치명타 발동시 다음 공격의 데미지가 20% 증가',
                     'effect': 'witch_amplify'
                 },
                 '현자': {
@@ -173,17 +183,22 @@ class GameDataLoader:
                 },
                 '궁사': {
                     'name': '정밀 사격',
-                    'description': '치명타 확률이 5% 증가하고 치명타 배율 2배',
+                    'description': '치명타 확률이 5% 증가하고 치명타 배율이 2배 증가',
                     'effect': 'archer_precision'
                 },
                 '암살자': {
                     'name': '암습',
-                    'description': '5% 확률로 즉사 공격 (허수아비 최대 체력의 10% 데미지)',
+                    'description': '3% 확률로 즉사 공격 (허수아비 최대 체력의 5% 데미지)',
                     'effect': 'assassin_ambush'
+                },
+                '권력가': {
+                    'name': '권력의 맛',
+                    'description': '상점 10% 할인, 폐기 골드 10% 추가, 골드 획득 20% 증가',
+                    'effect': 'power_broker'
                 },
                 '마법사': {
                     'name': '마나 흡수',
-                    'description': '공격 시 데미지의 2%만큼 마나 회복',
+                    'description': '공격시 데미지의 2% 만큼 마나 회복',
                     'effect': 'mage_mana_drain'
                 },
                 '사냥꾼': {
@@ -196,20 +211,40 @@ class GameDataLoader:
                     'description': '재생 100, 인색 100 증가',
                     'effect': 'bard_melody'
                 },
+                '흑막': {
+                    'name': '배후 조종',
+                    'description': '골드 획득 15% 증가 + 모든 능력치 5% 증가',
+                    'effect': 'mastermind'
+                },
                 '영혼술사': {
                     'name': '영혼 수확',
-                    'description': '허수아비 격파 시 최대 체력과 마나 +1 추가',
+                    'description': '허수아비 격파시 최대 체력과 마나 +1 추가',
                     'effect': 'necromancer_harvest'
                 },
                 '흑마법사': {
                     'name': '어둠의 힘',
-                    'description': '재생 +100, 행운 +5%',
+                    'description': '재생 100, 행운 5% 증가',
                     'effect': 'warlock_dark_power'
+                },
+                '선동가': {
+                    'name': '대중 선동',
+                    'description': '공격시 5% 확률로 데미지 1.5배, 경험치 15% 증가',
+                    'effect': 'demagogue'
                 },
                 '야만전사': {
                     'name': '광전사의 분노',
-                    'description': '불굴 +5%, 근력 +100',
+                    'description': '불굴 5%, 근력 100 증가',
                     'effect': 'berserker_rage'
+                },
+                '부패자': {
+                    'name': '부패한 힘',
+                    'description': '골드 획득 15% 증가, 치명타 5% 증가',
+                    'effect': 'corrupt_power'
+                },
+                '독재자': {
+                    'name': '철권 통치',
+                    'description': '공격시 5% 확률로 데미지 1.5배, 공격력 10% 증가',
+                    'effect': 'dictator_rule'
                 }
             }
     

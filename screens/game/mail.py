@@ -87,18 +87,22 @@ class MailSystem:
         success, msg = self.game.db.receive_mail_rewards(mail_id, user_id)
         
         if success:
-            # 플레이어 데이터 갱신 (골드, 다이아가 DB에서 업데이트됨)
+            # 플레이어 데이터 갱신 (player_stats 테이블에서 골드/다이아 로드)
             cursor = self.game.db.connection.cursor(dictionary=True)
-            cursor.execute("SELECT gold, diamond FROM users WHERE id = %s", (user_id,))
-            result = cursor.fetchone()
+            cursor.execute("SELECT gold, diamond FROM player_stats WHERE user_id = %s", (user_id,))
+            stats_result = cursor.fetchone()
             cursor.close()
             
-            if result:
-                self.game.gold = result['gold']
-                self.game.diamond = result['diamond']
+            if stats_result:
+                self.game.gold = stats_result['gold']
+                self.game.diamond = stats_result['diamond']
             
             # 우편 목록 갱신
             self.load_mails()
+            
+            # 선택된 우편 정보 갱신
+            if self.selected_mail:
+                self.selected_mail = next((m for m in self.mail_list if m['id'] == self.selected_mail['id']), None)
         
         return success, msg
     

@@ -225,13 +225,17 @@ class ScarecrowSystem:
         # 저항력 초기화
         g.scarecrow_resistances = {key: 0 for key in g.scarecrow_resistances}
         
-        # 약점과 강점 설정
+        # 자신의 속성에 대해 레벨당 1~50% 랜덤 저항
+        # 레벨 200부터 시작하므로 (레벨 - 199)를 사용
+        level_bonus = g.scarecrow_level - 199
+        # 1~50% 사이의 랜덤 값
+        resistance_value = random.randint(1, min(50, level_bonus))
+        g.scarecrow_resistances[g.scarecrow_element] = resistance_value
+        
+        # 약점과 강점 설정 (기존 시스템 유지)
         relations = self.element_relations[g.scarecrow_element]
         g.scarecrow_resistances[relations['weak']] = -50   # 약점
         g.scarecrow_resistances[relations['strong']] = 50  # 강점
-        
-        # 자신의 속성에는 30% 저항
-        g.scarecrow_resistances[g.scarecrow_element] = 30
     
     def get_player_weapon_element(self):
         """플레이어 무기 속성 확인"""
@@ -252,7 +256,9 @@ class ScarecrowSystem:
             return 1.0
         
         resistance = g.scarecrow_resistances.get(player_element, 0)
-        multiplier = 1.0 - (resistance / 100.0)
+        # 플레이어의 저항 능력치로 허수아비의 저항력 감소
+        effective_resistance = resistance * (1 - g.total_resistance / 100)
+        multiplier = 1.0 - (effective_resistance / 100.0)
         
         return max(0.5, min(1.5, multiplier))
     

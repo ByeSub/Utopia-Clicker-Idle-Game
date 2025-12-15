@@ -28,7 +28,8 @@ except:
     pass
 
 # 새로운 패키지 구조의 임포트
-from screens import LoadingScreen, LoginScreen, UpdateScreen
+from screens import LoadingScreen, LoginScreen, UpdateScreen, CharacterSelectionScreen
+from screens.settings_screen import SettingsScreen
 from game_screen import GameScreen  # 아직 리팩토링 진행 중
 from database import Database
 from config.constants import *
@@ -115,13 +116,6 @@ class Game:
         
         # 한글 입력 활성화
         pygame.key.set_text_input_rect(pygame.Rect(0, 0, self.width, self.height))
-        loading_screen.update_progress(30, "폰트 로딩 중")
-        loading_screen.draw(self.screen)
-        pygame.display.flip()
-        
-        loading_screen.update_progress(50, "데이터베이스 연결 중")
-        loading_screen.draw(self.screen)
-        pygame.display.flip()
         
         # 데이터베이스 연결
         self.db = Database()
@@ -129,21 +123,15 @@ class Game:
             print("데이터베이스 연결 실패! database.sql을 실행하여 데이터베이스를 생성하세요.")
             sys.exit(1)
         
-        loading_screen.update_progress(70, "UI 로딩 중")
-        loading_screen.draw(self.screen)
-        pygame.display.flip()
-        
         # 로그인 화면
         self.login_screen = LoginScreen(self.width, self.height)
+        self.character_selection_screen = None
         self.game_screen = None
+        self.settings_screen = None
         self.current_user = None
+        self.selected_character = None
         
-        loading_screen.update_progress(100, "완료")
-        loading_screen.draw(self.screen)
-        pygame.display.flip()
-        pygame.time.wait(100)  # 완료 메시지 잠깐 표시
-        
-        # 로그인 화면으로 전환
+        # 로그인 화면으로 전환 (로딩 화면 생략)
         self.current_screen = 'login'
     
     def check_for_updates(self):
@@ -244,8 +232,26 @@ class Game:
                     # 로그인 성공 체크
                     if self.login_screen.is_logged_in():
                         self.current_user = self.login_screen.get_user()
-                        self.game_screen = GameScreen(self.width, self.height, self.current_user, self.db)
-                        self.current_screen = 'game'
+                        self.character_selection_screen = CharacterSelectionScreen(self.width, self.height, self.current_user, self.db)
+                        self.current_screen = 'character_selection'
+                
+                elif self.current_screen == 'character_selection':
+                    result = self.character_selection_screen.handle_event(event)
+                    
+                    # 캐릭터 선택 완료
+                    if result == 'select':
+                        self.selected_character = self.character_selection_screen.get_selected_character()
+                        if self.selected_character:
+                            self.game_screen = GameScreen(self.width, self.height, self.current_user, self.db, self.selected_character)
+                            self.current_screen = 'game'
+                    
+                    # 로그아웃
+                    elif result == 'logout':
+                        self.character_selection_screen = None
+                        self.current_user = None
+                        self.selected_character = None
+                        self.login_screen = LoginScreen(self.width, self.height)
+                        self.current_screen = 'login'
                 
                 elif self.current_screen == 'game':
                     # 배경음악 종료 이벤트 처리
@@ -264,20 +270,40 @@ class Game:
                         # 로그인 화면 생성 시 자동으로 로그인 음악 재생됨
                         self.login_screen = LoginScreen(self.width, self.height)
                         self.current_screen = 'login'
+                
+                elif self.current_screen == 'settings':
+                    result = self.settings_screen.handle_event(event)
+                    
+                    if result == 'saved':
+                        # 설정 저장 후 게임 화면으로 복귀
+                        # 게임 화면에 새 설정 적용
+                        self.game_screen.reload_settings()
+                        self.settings_screen = None
+                        self.current_screen = 'game'
+                    elif result == 'cancel':
+                        # 취소 - 설정 저장 안함
+                        self.settings_screen = None
+                        self.current_screen = 'game'
             
             # 업데이트
             if self.current_screen == 'update':
                 self.update_screen.update(time_delta)
             elif self.current_screen == 'login':
                 self.login_screen.update(time_delta)
+            elif self.current_screen == 'character_selection':
+                self.character_selection_screen.update(time_delta)
             elif self.current_screen == 'game':
                 self.game_screen.update(time_delta)
+            elif self.current_screen == 'settings':
+                pass  # 설정 화면은 업데이트 불필요
             
             # 그리기
             if self.current_screen == 'update':
                 self.update_screen.draw()
             elif self.current_screen == 'login':
                 self.login_screen.draw(self.screen)
+            elif self.current_screen == 'character_selection':
+                self.character_selection_screen.draw(self.screen)
             elif self.current_screen == 'game':
                 self.game_screen.draw(self.screen)
                 
@@ -287,6 +313,8 @@ class Game:
                 # 버전 텍스트 너비 계산 (대략 v1.0.0 형태)
                 version_width = 60  # 버전 텍스트 예상 너비
                 self.screen.blit(fps_text, (10 + version_width, self.height - 25))
+            elif self.current_screen == 'settings':
+                self.settings_screen.draw()
             
             # 종료 확인 팝업
             if show_exit_confirm:
